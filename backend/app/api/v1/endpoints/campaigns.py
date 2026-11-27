@@ -22,6 +22,24 @@ from app.services.keitaro_client import KeitaroAPIError
 router = APIRouter()
 
 
+async def _load_campaign(db: AsyncSession, campaign_id: int) -> Campaign:
+    """Load a campaign with nested streams + offers, or raise 404."""
+
+    stmt = (
+        select(Campaign)
+        .options(selectinload(Campaign.streams).selectinload(Stream.offers))
+        .where(Campaign.id == campaign_id)
+    )
+    result = await db.execute(stmt)
+    campaign = result.scalar_one_or_none()
+    if campaign is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Campaign {campaign_id} not found.",
+        )
+    return campaign
+
+
 @router.post(
     "/campaigns",
     response_model=CampaignOut,
@@ -123,3 +141,99 @@ async def cancel_campaign_endpoint(
             content={"detail": "Draft campaign discarded", "deleted": True},
         )
     return reloaded
+
+
+@router.post(
+    "/campaigns/{campaign_id}/push",
+    response_model=CampaignOut,
+    summary="Push the whole campaign to Keitaro (Push All)",
+)
+async def push_campaign_endpoint(
+    campaign_id: int,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """Push an entire campaign to Keitaro.
+
+    * A pending-delete campaign (``is_deleted``) is purged: deleted in Keitaro
+      (a 404 is ignored) and removed locally, returning
+      ``{"detail": "Campaign #N deleted from Keitaro", "deleted": true}``.
+    * A draft is created in full (campaign + all streams).
+    * An existing campaign has only its dirty streams pushed.
+    """
+
+    campaign = await _load_campaign(db, campaign_id)
+    client = request.app.state.keitaro_client
+    try:
+        result = await editor_service.push_campaign(db, campaign, client)
+    except KeitaroAPIError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Failed to push to Keitaro: {exc.message}",
+        ) from exc
+
+    if isinstance(result, editor_service.CampaignDeleted):
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={
+                "detail": f"Campaign #{result.keitaro_id} deleted from Keitaro",
+                "deleted": True,
+            },
+        )
+    return result
+
+
+@router.delete(
+    "/campaigns/{campaign_id}",
+    response_model=CampaignOut,
+    summary="Delete a campaign (deferred for pushed campaigns)",
+)
+async def delete_campaign_endpoint(
+    campaign_id: int,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """Delete a campaign (local-first deferred delete).
+
+    * A never-pushed draft is deleted immediately and a
+      ``{"detail": "Draft campaign deleted", "deleted": true}`` payload is
+      returned.
+    * A pushed campaign is flagged ``is_deleted`` (PENDING DELETE) locally with
+      **no** Keitaro call; the refreshed campaign is returned. The upstream
+      delete happens on the next "Push All", and Cancel/Discard restores it.
+    """
+
+    campaign = await _load_campaign(db, campaign_id)
+    client = request.app.state.keitaro_client
+    result = await editor_service.delete_campaign(db, campaign, client)
+    if result is None:
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={"detail": "Draft campaign deleted", "deleted": True},
+        )
+    return result
+
+
+@router.post(
+    "/campaigns/fetch-all",
+    summary="Fetch / import all campaigns from Keitaro",
+)
+async def fetch_all_campaigns_endpoint(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, int]:
+    """Import or refresh every campaign from Keitaro.
+
+    Returns a ``{campaigns_fetched, streams_fetched, campaigns_skipped}`` summary.
+    Clean local campaigns are refreshed; ones with unsaved edits or a pending
+    delete are skipped (never overwritten).
+    """
+
+    client = request.app.state.keitaro_client
+    try:
+        return await editor_service.fetch_all_from_kt(db, client)
+    except KeitaroAPIError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Failed to fetch campaigns from Keitaro: {exc.message}",
+        ) from exc

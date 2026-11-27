@@ -39,7 +39,7 @@ from sqlalchemy.pool import NullPool  # noqa: E402
 from app.core.database import get_db  # noqa: E402
 from app.main import create_app  # noqa: E402
 from app.models import Base  # noqa: E402
-from app.services.keitaro_client import KeitaroAPIError  # noqa: E402
+from app.services.keitaro_client import KeitaroAPIError, KeitaroNotFound  # noqa: E402
 
 
 @compiles(JSONB, "sqlite")
@@ -77,6 +77,11 @@ class FakeKeitaroClient:
         # Live server state.
         self.live_campaign_streams: dict[int, list[dict[str, Any]]] = {}
         self.streams_by_id: dict[int, dict[str, Any]] = {}
+        # Campaigns returned by ``list_campaigns`` (Fetch All).
+        self.live_campaigns: list[dict[str, Any]] = []
+        # Campaign ids whose ``get_campaign_streams`` should 404 (deleted
+        # upstream between the list and the per-campaign read).
+        self.notfound_campaign_streams: set[int] = set()
 
         # Fault-injection flags: when True the matching method raises a
         # KeitaroAPIError (used to test rollback / error-path invariants).
@@ -85,6 +90,9 @@ class FakeKeitaroClient:
         self.raise_on_update_stream = False
         self.raise_on_get_stream = False
         self.raise_on_get_campaign_streams = False
+        self.raise_on_list_campaigns = False
+        self.raise_on_delete_campaign = False
+        self.raise_notfound_on_delete_campaign = False
 
         # Counters (to assert "no Keitaro call happened").
         self.get_campaign_streams_calls = 0
@@ -133,10 +141,17 @@ class FakeKeitaroClient:
         return record
 
     async def delete_campaign(self, campaign_id: int) -> Any:
+        if self.raise_notfound_on_delete_campaign:
+            raise KeitaroNotFound(404, "campaign not found", "/campaigns")
+        self._maybe_raise(self.raise_on_delete_campaign)
         self.deleted_campaigns.append(campaign_id)
         return {}
 
     # Reads ------------------------------------------------------------------
+    async def list_campaigns(self) -> list[dict[str, Any]]:
+        self._maybe_raise(self.raise_on_list_campaigns)
+        return self.live_campaigns
+
     async def get_stream(self, stream_id: int) -> dict[str, Any]:
         self._maybe_raise(self.raise_on_get_stream)
         return self.streams_by_id[stream_id]
@@ -146,6 +161,8 @@ class FakeKeitaroClient:
     ) -> list[dict[str, Any]]:
         self.get_campaign_streams_calls += 1
         self._maybe_raise(self.raise_on_get_campaign_streams)
+        if campaign_id in self.notfound_campaign_streams:
+            raise KeitaroNotFound(404, "campaign not found", "/campaigns")
         return self.live_campaign_streams.get(campaign_id, [])
 
 

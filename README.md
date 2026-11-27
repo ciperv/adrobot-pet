@@ -105,6 +105,7 @@ React 18 + Vite + TypeScript + TailwindCSS. Вся визуальная сист
 | `domain_id` | `int \| None` | ID домена Keitaro. |
 | `group_id` | `int \| None` | ID группы кампаний. |
 | `traffic_source_id` | `int \| None` | ID источника трафика. |
+| `is_deleted` | `bool` | Флаг **отложенного удаления** (PENDING DELETE). `false` по умолчанию. Для запушенной кампании `DELETE` лишь помечает её `is_deleted = true` (Keitaro не трогается); реальный `DELETE` в Keitaro + удаление локально происходят при следующем **Push All**. `Cancel` снимает флаг и восстанавливает кампанию из живого сервера. |
 | `created_at` | `datetime` (tz) | Время создания (`server_default=now()`). |
 
 ### `streams` (модель `Stream`)
@@ -253,6 +254,7 @@ alembic history                             # история ревизий
 | --- | --- |
 | `0001_initial` | Базовая схема: `campaigns`, `streams`, `stream_offers` (с native-enum `offer_status`). |
 | `0002_nullable_keitaro_id` | Делает `campaigns.keitaro_id` и `streams.keitaro_id` **nullable** (`ALTER COLUMN ... DROP NOT NULL`) для локальных черновиков. Уникальные индексы сохраняются — Postgres допускает несколько `NULL`. |
+| `0003_campaign_is_deleted` | Добавляет `campaigns.is_deleted` (`boolean NOT NULL server_default false`) — флаг отложенного удаления (PENDING DELETE). |
 
 ---
 
@@ -305,10 +307,13 @@ Keitaro, пока пользователь не нажмёт **Push to KT**. Ф�
 | **Remove Offer** | `POST .../offers/{offer_id}/remove` | Мягкое удаление: `status = removed`, `current_share = 0`, `is_pinned = False`, перераспределяет вес, `is_dirty = True`. |
 | **Bring Back** | `POST .../offers/{offer_id}/bring-back` | Возвращает `removed` → `active`, пересчитывает веса, `is_dirty = True`. |
 | **Pin / Share** | `PATCH .../offers/{offer_id}` | Задаёт `current_share` (валидируется/зажимается) и/или `is_pinned`, пересчитывает, `is_dirty = True`. |
-| **Push to KT** | `POST /streams/{stream_id}/push` | **Единственный путь записи в Keitaro.** Если кампания ещё не на сервере (`keitaro_id = NULL`) — сначала `POST /campaigns`, затем `POST /streams` для каждого ещё не созданного потока (Stream 1 — redirect + country-фильтр, Stream 2 — landings + active-офферы), затем `PUT /streams/{keitaro_id}` целевого потока. На успехе `synced_* = current/status`, `is_dirty = False` (и для только что созданных соседних потоков). При любой ошибке Keitaro — откат (без частичного коммита `keitaro_id`), `is_dirty` остаётся `True`, **HTTP 502**. |
+| **Push to KT (поток)** | `POST /streams/{stream_id}/push` | **Запись в Keitaro только этого потока.** Если кампания ещё не на сервере (`keitaro_id = NULL`) — сначала `POST /campaigns`, затем `POST /streams` **только для целевого потока** (соседние остаются локальными черновиками: `keitaro_id = NULL`, `is_dirty = True`). Если кампания уже на сервере — строго `PUT /streams/{keitaro_id}` целевого потока (соседи не трогаются). На успехе у целевого потока `synced_* = current/status`, `is_dirty = False`. При любой ошибке Keitaro — откат (без частичного коммита `keitaro_id`), `is_dirty` остаётся `True`, **HTTP 502**. |
+| **Push All (кампания)** | `POST /campaigns/{campaign_id}/push` | Пуш **всей** кампании. Если `is_deleted = true` — **удаляет** кампанию: `DELETE /campaigns/{keitaro_id}` в Keitaro (404 игнорируется) + удаление локально, ответ `{"detail": "Campaign #N deleted from Keitaro", "deleted": true}`. Если черновик (`keitaro_id = NULL`) — создаёт кампанию + **все** потоки. Если уже в Keitaro — пушит только `is_dirty`-потоки (чистые не трогает). Одна транзакция; ошибка Keitaro → откат + **502**. |
+| **Delete (кампания, отложенное)** | `DELETE /campaigns/{campaign_id}` | **Локальный deferred-delete.** Черновик (`keitaro_id = NULL`) удаляется сразу (`{"detail": "Draft campaign deleted", "deleted": true}`). Запушенная кампания помечается `is_deleted = true` + `is_dirty = true` **без обращения к Keitaro** и возвращается как `CampaignOut`; реальное удаление — при следующем **Push All**, а **Cancel** восстанавливает её из живого сервера. |
 | **Cancel (поток)** | `POST /streams/{stream_id}/cancel` | Если поток ни разу не пушился (`keitaro_id = NULL`) — локальный черновик потока (и его офферы) **удаляется**. Иначе — **чтение живого** состояния с сервера (`GET /streams/{id}`) и перезапись локального черновика из него (см. ниже). |
-| **Cancel (кампания)** | `POST /campaigns/{campaign_id}/cancel` | Если кампания ни разу не пушилась — **удаляется** целиком, ответ `{"detail": "Draft campaign discarded", "deleted": true}`. Иначе — `GET /campaigns/{keitaro_id}/streams` и перезапись всех локальных потоков/офферов из живого сервера. |
-| **Fetch from KT** | `POST /campaigns/{campaign_id}/fetch-streams` | `GET /campaigns/{keitaro_id}/streams` и разбор различий (см. ниже). |
+| **Cancel (кампания)** | `POST /campaigns/{campaign_id}/cancel` | Если кампания ни разу не пушилась — **удаляется** целиком, ответ `{"detail": "Draft campaign discarded", "deleted": true}`. Если помечена `is_deleted` (PENDING DELETE) — **восстанавливает** её: снимает флаг и перечитывает живое состояние. Иначе — `GET /campaigns/{keitaro_id}/streams` и перезапись всех локальных потоков/офферов из живого сервера. |
+| **Fetch from KT (кампания)** | `POST /campaigns/{campaign_id}/fetch-streams` | `GET /campaigns/{keitaro_id}/streams` и разбор различий (см. ниже). |
+| **Fetch All from KT** | `POST /campaigns/fetch-all` | `GET /campaigns`, затем для каждой — `GET /campaigns/{id}/streams`. Отсутствующие локально кампании **создаются** (потоки + офферы, `current = synced = share`); чистые локальные — **обновляются** (как `fetch-streams`); с несохранёнными правками (`is_dirty`) или `is_deleted` — **пропускаются** (не перезаписываются). 404 по одной кампании пропускается без ошибки. Возвращает сводку `{campaigns_fetched, streams_fetched, campaigns_skipped}`. Ошибка Keitaro → **502**. |
 
 ### Логика Cancel / Fetch (diff с живым сервером)
 
@@ -350,9 +355,12 @@ Keitaro, пока пользователь не нажмёт **Push to KT**. Ф�
 | `POST` | `/campaigns/{campaign_id}/streams/{stream_id}/offers/{offer_id}/bring-back` | **Bring Back** (`removed` → `active`). Конфликт (уже active) → `409`. |
 | `PATCH` | `/campaigns/{campaign_id}/streams/{stream_id}/offers/{offer_id}` | Задать `current_share` и/или `is_pinned`. Тело: `{current_share?, is_pinned?}`. Невозможная математика → `422`. |
 | `POST` | `/streams/{stream_id}/cancel` | **Cancel (поток)**: удалить непушившийся черновик или перезаписать из живого Keitaro. Ошибка Keitaro → `502`. |
-| `POST` | `/streams/{stream_id}/push` | **Push to KT** (единственная запись в Keitaro): при первом пуше материализует кампанию + потоки, затем `PUT /streams/{keitaro_id}`. Ошибка Keitaro → `502` (черновик остаётся dirty). |
-| `POST` | `/campaigns/{campaign_id}/cancel` | **Cancel (кампания)**: удалить непушившийся черновик (`{"deleted": true}`) или перезаписать всё из живого Keitaro. Ошибка Keitaro → `502`. |
+| `POST` | `/streams/{stream_id}/push` | **Push to KT (поток)**: запись **только этого потока**. Черновик → `POST /campaigns` + `POST /streams` только целевого потока (соседи остаются черновиками); иначе `PUT /streams/{keitaro_id}` целевого. Ошибка Keitaro → `502` (черновик остаётся dirty). |
+| `POST` | `/campaigns/{campaign_id}/push` | **Push All (кампания)**: `is_deleted` → `DELETE` в Keitaro (404 игнор) + удаление локально (`{"deleted": true}`); черновик → создать кампанию + все потоки; иначе пушить только `is_dirty`-потоки. Ошибка Keitaro → `502`. |
+| `DELETE` | `/campaigns/{campaign_id}` | **Delete (отложенное)**: черновик → удалить сразу (`{"deleted": true}`); запушенная → `is_deleted = true` + `is_dirty = true` без вызова Keitaro, вернуть `CampaignOut`. |
+| `POST` | `/campaigns/{campaign_id}/cancel` | **Cancel (кампания)**: удалить непушившийся черновик (`{"deleted": true}`), восстановить pending-delete из живого Keitaro, либо перезаписать всё из живого Keitaro. Ошибка Keitaro → `502`. |
 | `POST` | `/campaigns/{campaign_id}/fetch-streams` | **Fetch from KT**: синхронизация с живыми потоками Keitaro. Ошибка Keitaro → `502`. |
+| `POST` | `/campaigns/fetch-all` | **Fetch All from KT**: импорт/обновление всех кампаний; сводка `{campaigns_fetched, streams_fetched, campaigns_skipped}`. Dirty/pending-delete пропускаются; 404 по кампании игнорируется. Ошибка Keitaro → `502`. |
 
 ### Коды ошибок
 
@@ -398,8 +406,14 @@ pytest -q
 ```
 
 Сюита покрывает чистую математику весов (`share_calculator`), редакцию секретов
-в ошибках (`error_handling`) и **local-first** интеграцию (`local_first`,
-через `TestClient` + temp-SQLite + fake Keitaro без сети): создание черновика без
-записи в Keitaro, материализацию кампании+потоков при первом Push, удаление
-непушившихся черновиков при Cancel, перезапись из живого сервера, и регрессию
-MissingGreenlet (сериализация `CampaignOut` со вложенными `offers` без 500).
+в ошибках (`error_handling`) и **local-first** интеграцию (`local_first` +
+`push_all_delete_fetch`, через `TestClient` + temp-SQLite + fake Keitaro без
+сети): создание черновика без записи в Keitaro, **поточечный Push** (создаёт
+кампанию + только целевой поток; сосед остаётся черновиком; на существующей —
+`PUT` только целевого), **Push All** (создание всего черновика / пуш только
+dirty-потоков / очистка pending-delete с игнором 404), **отложенное удаление**
+(черновик исчезает сразу; запушенная → `is_deleted` без вызова Keitaro; Cancel
+восстанавливает), **Fetch All** (создание/обновление/пропуск dirty/deleted,
+сводка счётчиков, игнор 404), удаление непушившихся черновиков при Cancel,
+перезапись из живого сервера, и регрессию MissingGreenlet (сериализация
+`CampaignOut` со вложенными `offers` без 500).

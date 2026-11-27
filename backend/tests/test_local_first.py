@@ -102,9 +102,9 @@ def test_push_materialises_campaign_and_streams(client):
     assert resp.status_code == 200, resp.text
     body = resp.json()
 
-    # Campaign + both streams were created on the fake server.
+    # Per-stream push on a DRAFT: campaign + ONLY the target stream are created.
     assert len(fake.created_campaigns) == 1
-    assert len(fake.created_streams) == 2
+    assert len(fake.created_streams) == 1
     created_campaign = fake.created_campaigns[0]
     assert created_campaign["type"] == "position"
     assert created_campaign["cost_type"] == "CPC"
@@ -112,22 +112,24 @@ def test_push_materialises_campaign_and_streams(client):
     assert created_campaign["group_id"] == "10332"
     assert created_campaign["traffic_source_id"] == 836
 
-    # Ids written back; everything clean.
+    # The target stream is materialised + clean; the sibling stays a local draft.
     assert body["keitaro_id"] is not None
-    for stream in body["streams"]:
-        assert stream["keitaro_id"] is not None
-        assert stream["is_dirty"] is False
+    pushed_stream2 = _stream_by_position(body, 2)
+    assert pushed_stream2["keitaro_id"] is not None
+    assert pushed_stream2["is_dirty"] is False
+    sibling1 = _stream_by_position(body, 1)
+    assert sibling1["keitaro_id"] is None
+    assert sibling1["is_dirty"] is True
 
     # The target stream's offer is now synced at its current share.
-    pushed_stream2 = _stream_by_position(body, 2)
     offer = pushed_stream2["offers"][0]
     assert offer["current_share"] == 100
     assert offer["synced_share"] == 100
     assert offer["synced_status"] == "active"
 
-    # The target stream received a PUT update.
-    assert len(fake.updated_streams) == 1
-    assert fake.updated_streams[0][0] == pushed_stream2["keitaro_id"]
+    # The freshly created draft stream was written by the POST; no redundant PUT
+    # is issued for it (avoids an orphan/duplicate on a retry).
+    assert len(fake.updated_streams) == 0
 
     # The campaign id is stable across the push.
     assert body["id"] == campaign_id
@@ -139,13 +141,15 @@ def test_push_of_already_pushed_stream_only_updates(client):
     stream2 = _stream_by_position(data, 2)
     client.post(f"/api/v1/streams/{stream2['id']}/push")
     assert len(fake.created_campaigns) == 1
+    assert len(fake.created_streams) == 1  # only the target stream
 
-    # Second push of the same (now materialised) campaign: no new creates.
+    # Second push of the same (now materialised) campaign: no new creates, and
+    # exactly one PUT (the first draft push did a POST, not a PUT).
     resp = client.post(f"/api/v1/streams/{stream2['id']}/push")
     assert resp.status_code == 200
     assert len(fake.created_campaigns) == 1
-    assert len(fake.created_streams) == 2
-    assert len(fake.updated_streams) == 2  # one PUT per push
+    assert len(fake.created_streams) == 1
+    assert len(fake.updated_streams) == 1  # only the second push issues a PUT
 
 
 # --------------------------------------------------------------------------- #

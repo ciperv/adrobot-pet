@@ -13,6 +13,9 @@ export interface Campaign {
   group_id: number | null;
   traffic_source_id: number | null;
   created_at: string;
+  // `true` once the campaign is marked for deletion locally (PENDING DELETE).
+  // It is removed from Keitaro only after a "Push All to KT".
+  is_deleted: boolean;
   streams?: Stream[];
 }
 
@@ -96,4 +99,11 @@ export function isDeletedResponse(
     "deleted" in res &&
     (res as { deleted: unknown }).deleted === true
   );
+}
+
+// Response of `POST /api/v1/campaigns/fetch-all` (Fetch All from Keitaro).
+export interface FetchAllResponse {
+  campaigns_fetched: number;
+  streams_fetched: number;
+  campaigns_skipped: number;
 }

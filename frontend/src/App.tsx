@@ -8,6 +8,7 @@ import {
   type DomainRef,
   type GroupRef,
   type OfferRef,
+  type Stream,
   type StreamOffer,
   type TrafficSourceRef,
 } from "./api";
@@ -17,6 +18,7 @@ import { NewCampaignCard } from "./components/NewCampaignCard";
 import { CampaignSelector } from "./components/CampaignSelector";
 import { ActivityConsole } from "./components/ActivityConsole";
 import { StreamEditor } from "./components/StreamEditor";
+import { ConfirmModal } from "./components/ConfirmModal";
 
 // Turn any thrown value into a clear, user-friendly message for the activity
 // console. ApiError already carries the backend `detail` (extracted in the API
@@ -32,6 +34,14 @@ function errorMessage(err: unknown): string {
     return err.message;
   }
   return String(err);
+}
+
+// Human-friendly stream label for the activity console. Replaces the internal
+// local `stream.id` with the stream name, position and Keitaro id (or DRAFT).
+function streamLabel(stream: Stream): string {
+  const kt =
+    stream.keitaro_id == null ? "DRAFT" : `KT #${stream.keitaro_id}`;
+  return `"${stream.name}" (POS ${stream.position}, ${kt})`;
 }
 
 function Workspace() {
@@ -51,6 +61,10 @@ function Workspace() {
 
   const [creating, setCreating] = useState(false);
   const [fetching, setFetching] = useState(false);
+  const [fetchingAll, setFetchingAll] = useState(false);
+
+  // Campaign queued in the delete-confirmation modal (null = closed).
+  const [deleteTarget, setDeleteTarget] = useState<Campaign | null>(null);
 
   // Tracks in-flight editor mutations by a stable key (e.g. `push:3`,
   // `share:7`) so the matching button/input can be disabled while its request
@@ -233,23 +247,43 @@ function Workspace() {
     }
   }, [selectedId, campaigns, log, applyCampaign, loadCampaigns]);
 
+  // Fetch every Keitaro campaign + its streams into the local DB, then reload.
+  const handleFetchAll = useCallback(async () => {
+    setFetchingAll(true);
+    log("Fetching all campaigns and streams from Keitaro…", "info");
+    try {
+      const res = await endpoints.fetchAll();
+      let msg = `Fetched ${res.campaigns_fetched} campaign(s) and ${res.streams_fetched} stream(s) from Keitaro`;
+      if (res.campaigns_skipped > 0) {
+        msg += ` — ${res.campaigns_skipped} campaign(s) skipped`;
+      }
+      log(msg, "success");
+      await loadCampaigns();
+    } catch (err) {
+      log(`Fetch all failed — ${errorMessage(err)}`, "error");
+    } finally {
+      setFetchingAll(false);
+    }
+  }, [log, loadCampaigns]);
+
   const handleAddOffer = useCallback(
-    async (streamId: number, offer: OfferRef): Promise<boolean> => {
+    async (stream: Stream, offer: OfferRef): Promise<boolean> => {
       if (selectedId == null) {
         return false;
       }
+      const label = streamLabel(stream);
       let ok = false;
-      await runPending(`add:${streamId}`, async () => {
-        log(`Adding offer "${offer.name}" (#${offer.id}) to stream #${streamId}…`, "info");
+      await runPending(`add:${stream.id}`, async () => {
+        log(`Adding offer "${offer.name}" (#${offer.id}) to ${label}…`, "info");
         try {
           const updated = await endpoints.addOffer(
             selectedId,
-            streamId,
+            stream.id,
             offer.id,
             offer.name,
           );
           applyCampaign(updated);
-          log(`Offer "${offer.name}" added to stream #${streamId}`, "success");
+          log(`Offer "${offer.name}" added to ${label}`, "success");
           ok = true;
         } catch (err) {
           log(`Add offer failed — ${errorMessage(err)}`, "error");
@@ -261,12 +295,13 @@ function Workspace() {
   );
 
   const handleShareChange = useCallback(
-    async (offer: StreamOffer, share: number) => {
+    async (stream: Stream, offer: StreamOffer, share: number) => {
       if (selectedId == null) {
         return;
       }
+      const label = streamLabel(stream);
       await runPending(`share:${offer.id}`, async () => {
-        log(`Setting "${offer.offer_name}" share to ${share}%…`, "info");
+        log(`Setting "${offer.offer_name}" share to ${share}% on ${label}…`, "info");
         try {
           const updated = await endpoints.updateOffer(
             selectedId,
@@ -275,7 +310,7 @@ function Workspace() {
             { current_share: share },
           );
           applyCampaign(updated);
-          log(`Share of "${offer.offer_name}" set to ${share}%`, "success");
+          log(`Share of "${offer.offer_name}" set to ${share}% on ${label}`, "success");
         } catch (err) {
           log(`Share change failed — ${errorMessage(err)}`, "error");
         }
@@ -285,14 +320,15 @@ function Workspace() {
   );
 
   const handleTogglePin = useCallback(
-    async (offer: StreamOffer) => {
+    async (stream: Stream, offer: StreamOffer) => {
       if (selectedId == null) {
         return;
       }
+      const label = streamLabel(stream);
       const nextPinned = !offer.is_pinned;
       await runPending(`pin:${offer.id}`, async () => {
         log(
-          `${nextPinned ? "Pinning" : "Unpinning"} "${offer.offer_name}"…`,
+          `${nextPinned ? "Pinning" : "Unpinning"} "${offer.offer_name}" on ${label}…`,
           "info",
         );
         try {
@@ -304,7 +340,7 @@ function Workspace() {
           );
           applyCampaign(updated);
           log(
-            `"${offer.offer_name}" ${nextPinned ? "pinned" : "unpinned"}`,
+            `"${offer.offer_name}" ${nextPinned ? "pinned" : "unpinned"} on ${label}`,
             "success",
           );
         } catch (err) {
@@ -316,12 +352,13 @@ function Workspace() {
   );
 
   const handleRemove = useCallback(
-    async (offer: StreamOffer) => {
+    async (stream: Stream, offer: StreamOffer) => {
       if (selectedId == null) {
         return;
       }
+      const label = streamLabel(stream);
       await runPending(`remove:${offer.id}`, async () => {
-        log(`Removing "${offer.offer_name}" from stream #${offer.stream_id}…`, "info");
+        log(`Removing "${offer.offer_name}" from ${label}…`, "info");
         try {
           const updated = await endpoints.removeOffer(
             selectedId,
@@ -329,7 +366,7 @@ function Workspace() {
             offer.offer_id,
           );
           applyCampaign(updated);
-          log(`"${offer.offer_name}" removed`, "success");
+          log(`"${offer.offer_name}" removed from ${label}`, "success");
         } catch (err) {
           log(`Remove failed — ${errorMessage(err)}`, "error");
         }
@@ -339,12 +376,13 @@ function Workspace() {
   );
 
   const handleBringBack = useCallback(
-    async (offer: StreamOffer) => {
+    async (stream: Stream, offer: StreamOffer) => {
       if (selectedId == null) {
         return;
       }
+      const label = streamLabel(stream);
       await runPending(`bringback:${offer.id}`, async () => {
-        log(`Bringing back "${offer.offer_name}"…`, "info");
+        log(`Bringing back "${offer.offer_name}" on ${label}…`, "info");
         try {
           const updated = await endpoints.bringBackOffer(
             selectedId,
@@ -352,7 +390,7 @@ function Workspace() {
             offer.offer_id,
           );
           applyCampaign(updated);
-          log(`"${offer.offer_name}" brought back`, "success");
+          log(`"${offer.offer_name}" brought back on ${label}`, "success");
         } catch (err) {
           log(`Bring back failed — ${errorMessage(err)}`, "error");
         }
@@ -362,13 +400,14 @@ function Workspace() {
   );
 
   const handlePush = useCallback(
-    async (streamId: number) => {
-      await runPending(`push:${streamId}`, async () => {
-        log(`Pushing stream #${streamId} to KT…`, "info");
+    async (stream: Stream) => {
+      const label = streamLabel(stream);
+      await runPending(`push:${stream.id}`, async () => {
+        log(`Pushing ${label} to KT…`, "info");
         try {
-          const updated = await endpoints.pushStream(streamId);
+          const updated = await endpoints.pushStream(stream.id);
           applyCampaign(updated);
-          log(`Stream #${streamId} pushed to KT`, "success");
+          log(`${label} pushed to KT`, "success");
         } catch (err) {
           log(`Push failed — ${errorMessage(err)}`, "error");
         }
@@ -378,11 +417,12 @@ function Workspace() {
   );
 
   const handleCancel = useCallback(
-    async (streamId: number) => {
-      await runPending(`cancel:${streamId}`, async () => {
-        log(`Reverting stream #${streamId} from Keitaro server…`, "info");
+    async (stream: Stream) => {
+      const label = streamLabel(stream);
+      await runPending(`cancel:${stream.id}`, async () => {
+        log(`Reverting ${label} from Keitaro server…`, "info");
         try {
-          const updated = await endpoints.cancelStream(streamId);
+          const updated = await endpoints.cancelStream(stream.id);
           if (isDeletedResponse(updated)) {
             log(updated.detail, "error");
             setSelectedId(null);
@@ -392,11 +432,73 @@ function Workspace() {
           applyCampaign(updated);
           const remaining = (updated.streams ?? []).length;
           log(
-            `Stream #${streamId} reverted — campaign now has ${remaining} stream(s) in sync with Keitaro`,
+            `${label} reverted — campaign now has ${remaining} stream(s) in sync with Keitaro`,
             "success",
           );
         } catch (err) {
           log(`Cancel failed — ${errorMessage(err)}`, "error");
+        }
+      });
+    },
+    [log, applyCampaign, runPending, loadCampaigns],
+  );
+
+  // Push All (right column header). Materialises a draft / flushes every dirty
+  // stream, or pushes a pending delete to Keitaro. A `{ deleted: true }` result
+  // means the campaign vanished → clear selection + reload; otherwise apply the
+  // returned campaign in place.
+  const handlePushAll = useCallback(
+    async (campaign: Campaign) => {
+      await runPending(`pushAll:${campaign.id}`, async () => {
+        log(`Pushing all streams of "${campaign.name}" to KT…`, "info");
+        try {
+          const res = await endpoints.pushAll(campaign.id);
+          if (isDeletedResponse(res)) {
+            log(res.detail, "error");
+            setSelectedId(null);
+            await loadCampaigns();
+            return;
+          }
+          applyCampaign(res);
+          log(
+            `Campaign "${campaign.name}" pushed to KT — ${(res.streams ?? []).length} stream(s) in sync`,
+            "success",
+          );
+        } catch (err) {
+          log(`Push all failed — ${errorMessage(err)}`, "error");
+        }
+      });
+    },
+    [log, applyCampaign, runPending, loadCampaigns],
+  );
+
+  // Delete (custom modal confirm). A pushed campaign returns the updated
+  // campaign now marked `is_deleted` (PENDING DELETE); a never-pushed draft is
+  // removed immediately (`deleted: true`) → clear selection + reload.
+  const handleDeleteCampaign = useCallback(
+    async (campaign: Campaign) => {
+      await runPending(`deleteCampaign:${campaign.id}`, async () => {
+        log(`Deleting campaign "${campaign.name}"…`, "info");
+        try {
+          const res = await endpoints.deleteCampaign(campaign.id);
+          if (isDeletedResponse(res)) {
+            log(
+              `Draft campaign "${campaign.name}" deleted (never pushed to Keitaro)`,
+              "success",
+            );
+            setDeleteTarget(null);
+            setSelectedId(null);
+            await loadCampaigns();
+            return;
+          }
+          applyCampaign(res);
+          log(
+            `Campaign "${campaign.name}" marked PENDING DELETE — push all to remove it from Keitaro`,
+            "success",
+          );
+          setDeleteTarget(null);
+        } catch (err) {
+          log(`Delete failed — ${errorMessage(err)}`, "error");
         }
       });
     },
@@ -465,6 +567,8 @@ function Workspace() {
             onSelect={setSelectedId}
             onFetch={handleFetchStreams}
             fetching={fetching}
+            onFetchAll={handleFetchAll}
+            fetchingAll={fetchingAll}
           />
           <ActivityConsole />
         </div>
@@ -482,10 +586,41 @@ function Workspace() {
             onBringBack={handleBringBack}
             onPush={handlePush}
             onCancel={handleCancel}
+            onPushAll={handlePushAll}
             onCancelCampaign={handleCancelCampaign}
+            onDelete={setDeleteTarget}
           />
         </div>
       </main>
+
+      <ConfirmModal
+        open={deleteTarget != null}
+        title="Delete campaign"
+        confirmLabel="Confirm delete"
+        busy={
+          deleteTarget != null &&
+          isPending(`deleteCampaign:${deleteTarget.id}`)
+        }
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={() => {
+          if (deleteTarget) {
+            void handleDeleteCampaign(deleteTarget);
+          }
+        }}
+      >
+        {deleteTarget && (
+          <div className="space-y-2">
+            <p className="text-gray-200">
+              Точно удалить кампанию «{deleteTarget.name}»?
+            </p>
+            <p>
+              {deleteTarget.keitaro_id == null
+                ? "Это черновик (DRAFT), ещё не отправленный в Keitaro — он будет удалён сразу."
+                : "Кампания будет помечена как PENDING DELETE локально и будет удалена из Keitaro только после «Push All to KT»."}
+            </p>
+          </div>
+        )}
+      </ConfirmModal>
     </div>
   );
 }

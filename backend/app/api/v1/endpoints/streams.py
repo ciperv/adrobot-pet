@@ -15,7 +15,7 @@ from app.models.campaign import Campaign
 from app.models.stream import Stream
 from app.schemas.campaign import CampaignOut, OfferAdd, OfferPatch
 from app.services import editor_service
-from app.services.editor_service import CampaignGone, EditorError
+from app.services.editor_service import CampaignGone, EditorError, stream_label
 from app.services.keitaro_client import KeitaroAPIError
 from app.services.share_calculator import ShareCalculationError
 
@@ -100,7 +100,7 @@ async def add_offer_endpoint(
     if stream.campaign_id != campaign_id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Stream {stream_id} does not belong to campaign {campaign_id}.",
+            detail=f"Stream {stream_label(stream)} does not belong to campaign {campaign_id}.",
         )
     client = request.app.state.keitaro_client
     try:
@@ -130,7 +130,7 @@ async def remove_offer_endpoint(
     if stream.campaign_id != campaign_id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Stream {stream_id} does not belong to campaign {campaign_id}.",
+            detail=f"Stream {stream_label(stream)} does not belong to campaign {campaign_id}.",
         )
     try:
         return await editor_service.remove_offer(db, stream, offer_id)
@@ -157,7 +157,7 @@ async def bring_back_offer_endpoint(
     if stream.campaign_id != campaign_id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Stream {stream_id} does not belong to campaign {campaign_id}.",
+            detail=f"Stream {stream_label(stream)} does not belong to campaign {campaign_id}.",
         )
     try:
         return await editor_service.bring_back_offer(db, stream, offer_id)
@@ -185,7 +185,7 @@ async def patch_offer_endpoint(
     if stream.campaign_id != campaign_id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Stream {stream_id} does not belong to campaign {campaign_id}.",
+            detail=f"Stream {stream_label(stream)} does not belong to campaign {campaign_id}.",
         )
     try:
         return await editor_service.update_offer(

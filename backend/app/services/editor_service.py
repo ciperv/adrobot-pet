@@ -12,14 +12,22 @@ Every local mutation sets ``stream.is_dirty = True`` and commits in a single
 transaction; on failure the transaction is rolled back and the exception
 propagates to the API layer.
 
-Keitaro is touched in exactly three places:
+Keitaro is touched in exactly these places:
 
-* :func:`push_stream` — the **only** write path. The first push of a draft
-  campaign materialises the campaign and all of its streams on the server, then
-  updates the target stream.
+* :func:`push_stream` — per-stream write path. The first push of a draft
+  campaign materialises the campaign and **only that target stream** on the
+  server (siblings stay local drafts); later pushes update strictly that stream.
+* :func:`push_campaign` — "Push All": creates a draft campaign + all its
+  streams, or pushes only the dirty streams of an existing campaign, or purges a
+  pending-delete campaign (``DELETE`` upstream + local removal).
+* :func:`delete_campaign` — deferred delete: flags a pushed campaign
+  ``is_deleted`` (PENDING DELETE) without calling Keitaro; a draft is removed
+  locally at once.
 * :func:`cancel_stream` / :func:`cancel_campaign` — read the **live** server
   state and overwrite the local draft from it (or delete a never-pushed draft).
-* :func:`fetch_streams` — live read that mirrors the server into the draft.
+  Cancelling a pending-delete campaign restores it from the server.
+* :func:`fetch_streams` / :func:`fetch_all_from_kt` — live reads that mirror the
+  server into the draft (single campaign, or every campaign).
 """
 
 from __future__ import annotations
@@ -64,6 +72,19 @@ class CampaignGone(Exception):
         super().__init__(f"Campaign #{keitaro_id} no longer exists in Keitaro")
 
 
+class CampaignDeleted:
+    """Sentinel returned by :func:`push_campaign` when a pending-delete campaign
+    was purged (DELETE upstream + local row removed).
+
+    Carries the Keitaro id so the endpoint can build a clear
+    ``{"detail": "Campaign #N deleted from Keitaro", "deleted": true}`` payload
+    instead of serialising a campaign that no longer exists.
+    """
+
+    def __init__(self, keitaro_id: int) -> None:
+        self.keitaro_id = keitaro_id
+
+
 async def _commit(db: AsyncSession) -> None:
     await db.commit()
 
@@ -95,6 +116,37 @@ def _find_offer(stream: Stream, offer_id: int) -> StreamOffer | None:
     return next(
         (offer for offer in stream.offers if offer.offer_id == offer_id), None
     )
+
+
+def stream_label(stream: Stream) -> str:
+    """Human label for a stream that never leaks its internal local PK.
+
+    Uses the stream name + position and the Keitaro id (or ``DRAFT`` when the
+    stream has not been pushed yet), per the no-internal-id logging rule.
+    """
+
+    if stream.keitaro_id is not None:
+        return f'"{stream.name}" (POS {stream.position}, KT #{stream.keitaro_id})'
+    return f'"{stream.name}" (POS {stream.position}, DRAFT)'
+
+
+def campaign_is_dirty(campaign: Campaign) -> bool:
+    """A campaign is "dirty" when any of its streams has unsaved local edits.
+
+    There is no campaign-level ``is_dirty`` column; dirtiness is derived from the
+    per-stream flags (the editor only ever mutates streams/offers).
+    """
+
+    return any(stream.is_dirty for stream in campaign.streams)
+
+
+def _mark_stream_synced(stream: Stream) -> None:
+    """Mark a stream clean: ``synced_* = current_*`` and ``is_dirty = False``."""
+
+    for offer in stream.offers:
+        offer.synced_share = offer.current_share
+        offer.synced_status = offer.status
+    stream.is_dirty = False
 
 
 # --------------------------------------------------------------------------- #
@@ -382,7 +434,17 @@ async def cancel_campaign(
       endpoint can respond with a "discarded" payload.
     * Already on Keitaro: every local stream/offer is overwritten from the live
       server (same rules as :func:`cancel_stream`, applied to all streams).
+    * Pending delete (``is_deleted is True``): Cancel/Discard **undoes** the
+      deferred delete — ``is_deleted`` is cleared and the campaign is re-synced
+      from the live server (it still exists in Keitaro until "Push All" purges
+      it), so the local draft is restored to server truth.
     """
+
+    # Undo a pending deferred delete before anything else: the campaign still
+    # lives in Keitaro (Push All is what purges it), so re-reading the live
+    # state below restores the local draft and clears the PENDING DELETE flag.
+    if campaign.is_deleted:
+        campaign.is_deleted = False
 
     if campaign.keitaro_id is None:
         try:
@@ -511,49 +573,60 @@ async def _ensure_campaign_refs(client: KeitaroClient, campaign: Campaign) -> No
 async def push_stream(
     db: AsyncSession, stream: Stream, client: KeitaroClient
 ) -> Campaign:
-    """Push the local draft to Keitaro (the only write path).
+    """Push **only this stream** to Keitaro (per-stream write path).
 
-    If the campaign has never been pushed (``keitaro_id is None``) the campaign
-    is created first, then every stream that is not yet on the server is
-    created. Finally the target stream is updated (``PUT``) with its current
-    active offers. On success the pushed stream and any just-created sibling
-    streams are marked clean with ``synced_* = current_*``.
+    * Draft campaign (``keitaro_id is None``): the campaign is created first
+      (``POST /campaigns``) and then **only this target stream** is created
+      (``POST /streams``). Sibling streams are left as local drafts
+      (``keitaro_id`` stays ``None``, ``is_dirty`` stays ``True``).
+    * Campaign already in Keitaro: strictly this stream is updated
+      (``PUT /streams/{target.keitaro_id}``); sibling streams' dirty/sync state
+      is **not** touched.
 
-    On **any** Keitaro error the transaction is rolled back (``is_dirty`` stays
-    ``True`` and no ``keitaro_id`` is persisted) and :class:`KeitaroAPIError`
-    propagates so the endpoint can return a redacted 502.
+    On success the target stream is marked clean (``synced_* = current_*``,
+    ``is_dirty = False``). On **any** Keitaro error the transaction is rolled
+    back (``is_dirty`` stays ``True`` and no ``keitaro_id`` is persisted) and
+    :class:`KeitaroAPIError` propagates so the endpoint can return a redacted
+    502.
     """
 
     # Work against a fully-loaded campaign tree (siblings + offers included).
     campaign = await _reload_campaign(db, stream.campaign_id)
     target = next((s for s in campaign.streams if s.id == stream.id), None)
     if target is None:  # pragma: no cover - defensive; stream always belongs
-        raise EditorError(f"Stream {stream.id} does not belong to its campaign.")
+        raise EditorError(
+            f"Stream {stream_label(stream)} does not belong to its campaign."
+        )
 
-    newly_created: list[Stream] = []
+    # Capture whether this is the first push of a DRAFT campaign. When we create
+    # the campaign + target stream fresh (POST), the POST body already wrote the
+    # full state, so a follow-up PUT is redundant and only adds a second failure
+    # point that could orphan a campaign/stream upstream. Only PUT a stream that
+    # already existed on the server.
+    was_draft = campaign.keitaro_id is None
+
     try:
-        # 1. Materialise the campaign on the server if this is the first push.
-        if campaign.keitaro_id is None:
+        # 1. Materialise the campaign on the server if this is the first push,
+        #    then create ONLY the target stream (siblings stay local drafts).
+        if was_draft:
             await _ensure_campaign_refs(client, campaign)
             kt_campaign = await client.create_campaign(
                 _build_campaign_create_payload(campaign)
             )
             campaign.keitaro_id = int(kt_campaign["id"])
+            kt_stream = await client.create_stream(
+                _build_stream_payload(campaign, target, include_campaign=True)
+            )
+            target.keitaro_id = int(kt_stream["id"])
 
-        # 2. Create any streams that are not yet on the server.
-        for sibling in campaign.streams:
-            if sibling.keitaro_id is None:
-                kt_stream = await client.create_stream(
-                    _build_stream_payload(campaign, sibling, include_campaign=True)
-                )
-                sibling.keitaro_id = int(kt_stream["id"])
-                newly_created.append(sibling)
-
-        # 3. Update the target stream with its current draft state.
-        await client.update_stream(
-            target.keitaro_id,
-            _build_stream_payload(campaign, target, include_campaign=False),
-        )
+        # 2. Update the target stream with its current draft state — only when it
+        #    pre-existed (a freshly created draft stream was already written by
+        #    the POST above). This is the only stream touched on this path.
+        if not was_draft:
+            await client.update_stream(
+                target.keitaro_id,
+                _build_stream_payload(campaign, target, include_campaign=False),
+            )
     except KeitaroAPIError:
         await _rollback(db)
         raise
@@ -564,19 +637,138 @@ async def push_stream(
         ) from exc
 
     try:
-        # Mark the pushed stream clean.
-        for offer in target.offers:
-            offer.synced_share = offer.current_share
-            offer.synced_status = offer.status
-        target.is_dirty = False
+        # Mark only the pushed stream clean; siblings are left untouched.
+        _mark_stream_synced(target)
+        await _commit(db)
+        return await _reload_campaign(db, campaign.id)
+    except Exception:
+        await _rollback(db)
+        raise
 
-        # Sibling streams just created on the server now exist there too.
-        for sibling in newly_created:
-            for offer in sibling.offers:
-                offer.synced_share = offer.current_share
-                offer.synced_status = offer.status
-            sibling.is_dirty = False
 
+# --------------------------------------------------------------------------- #
+# Push All (whole campaign) + deferred delete
+# --------------------------------------------------------------------------- #
+async def push_campaign(
+    db: AsyncSession, campaign: Campaign, client: KeitaroClient
+) -> Campaign | CampaignDeleted:
+    """Push the whole campaign to Keitaro ("Push All").
+
+    * Pending delete (``is_deleted is True``): the campaign is **purged** — a
+      ``DELETE /campaigns/{keitaro_id}`` is sent upstream (a 404 is ignored, the
+      campaign is already gone) and the local row is removed. Returns a
+      :class:`CampaignDeleted` sentinel carrying the Keitaro id.
+    * Draft (``keitaro_id is None``): the campaign and **all** its streams are
+      created with their current offers/filters; ids are written back and every
+      stream is marked clean.
+    * Already in Keitaro: each **dirty** stream is pushed (``PUT``, or ``POST``
+      if a sibling is still a never-pushed local draft); clean streams are left
+      untouched.
+
+    Single transaction; on any Keitaro error it is rolled back and
+    :class:`KeitaroAPIError` propagates (redacted 502 at the API layer).
+    """
+
+    campaign = await _reload_campaign(db, campaign.id)
+
+    # --- Pending delete: purge from Keitaro, then drop the local row. ------ #
+    if campaign.is_deleted:
+        kt_id = campaign.keitaro_id
+        if kt_id is not None:
+            try:
+                await client.delete_campaign(kt_id)
+            except KeitaroNotFound:
+                # Already gone upstream — treat as a successful purge.
+                pass
+            except KeitaroAPIError:
+                await _rollback(db)
+                raise
+        try:
+            await db.delete(campaign)
+            await _commit(db)
+        except Exception:
+            await _rollback(db)
+            raise
+        return CampaignDeleted(int(kt_id) if kt_id is not None else 0)
+
+    try:
+        if campaign.keitaro_id is None:
+            # First push of a draft: create the campaign + every stream.
+            await _ensure_campaign_refs(client, campaign)
+            kt_campaign = await client.create_campaign(
+                _build_campaign_create_payload(campaign)
+            )
+            campaign.keitaro_id = int(kt_campaign["id"])
+            for stream in campaign.streams:
+                kt_stream = await client.create_stream(
+                    _build_stream_payload(campaign, stream, include_campaign=True)
+                )
+                stream.keitaro_id = int(kt_stream["id"])
+                _mark_stream_synced(stream)
+        else:
+            # Already in Keitaro: push only the streams with unsaved edits.
+            for stream in campaign.streams:
+                if not stream.is_dirty:
+                    continue
+                if stream.keitaro_id is None:
+                    # A sibling still a local draft inside a pushed campaign:
+                    # materialise it on the server first.
+                    kt_stream = await client.create_stream(
+                        _build_stream_payload(campaign, stream, include_campaign=True)
+                    )
+                    stream.keitaro_id = int(kt_stream["id"])
+                else:
+                    await client.update_stream(
+                        stream.keitaro_id,
+                        _build_stream_payload(campaign, stream, include_campaign=False),
+                    )
+                _mark_stream_synced(stream)
+    except KeitaroAPIError:
+        await _rollback(db)
+        raise
+    except (KeyError, TypeError) as exc:
+        await _rollback(db)
+        raise KeitaroAPIError(
+            0, "Keitaro returned an unexpected create/update response."
+        ) from exc
+
+    try:
+        await _commit(db)
+        return await _reload_campaign(db, campaign.id)
+    except Exception:
+        await _rollback(db)
+        raise
+
+
+async def delete_campaign(
+    db: AsyncSession, campaign: Campaign, client: KeitaroClient
+) -> Campaign | None:
+    """Deferred delete of a campaign (the ``DELETE /campaigns/{id}`` endpoint).
+
+    * Never-pushed draft (``keitaro_id is None``): deleted from the local DB
+      immediately; ``None`` is returned so the endpoint responds with a
+      ``{"detail": "Draft campaign deleted", "deleted": true}`` payload.
+    * Already in Keitaro: **no** Keitaro call is made. The campaign is flagged
+      ``is_deleted = True`` (PENDING DELETE) and its streams marked dirty so the
+      campaign reads as having unsaved changes; the actual upstream ``DELETE``
+      happens later on "Push All". The refreshed campaign is returned.
+    """
+
+    if campaign.keitaro_id is None:
+        try:
+            await db.delete(campaign)
+            await _commit(db)
+        except Exception:
+            await _rollback(db)
+            raise
+        return None
+
+    try:
+        campaign.is_deleted = True
+        # There is no campaign-level is_dirty column; mark the streams dirty so
+        # the campaign is seen as having pending (unsaved) changes.
+        for stream in campaign.streams:
+            stream.is_dirty = True
         await _commit(db)
         return await _reload_campaign(db, campaign.id)
     except Exception:
@@ -693,3 +885,158 @@ async def fetch_streams(
     except Exception:
         await _rollback(db)
         raise
+
+
+# --------------------------------------------------------------------------- #
+# Fetch ALL campaigns from Keitaro (live read, bulk import)
+# --------------------------------------------------------------------------- #
+def _build_local_campaign(kt_campaign: dict[str, Any]) -> Campaign:
+    """Create a local ``Campaign`` (no streams yet) from a Keitaro payload."""
+
+    kt_id = int(kt_campaign["id"])
+    return Campaign(
+        keitaro_id=kt_id,
+        name=str(kt_campaign.get("name") or f"Campaign #{kt_id}"),
+        alias=kt_campaign.get("alias"),
+        geo=[],
+        domain_id=None,
+        group_id=None,
+        traffic_source_id=None,
+        is_deleted=False,
+    )
+
+
+def _build_local_stream(
+    campaign: Campaign, kt_stream: dict[str, Any], offer_names: dict[int, str]
+) -> Stream:
+    """Create a local ``Stream`` (+ active offers) from a Keitaro payload."""
+
+    position = kt_stream.get("position")
+    try:
+        position = int(position)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        position = 1
+    stream = Stream(
+        keitaro_id=int(kt_stream["id"]),
+        name=str(kt_stream.get("name") or f"Stream {position}"),
+        position=position,
+        schema=str(kt_stream.get("schema") or "landings"),
+        is_dirty=False,
+    )
+    for offer in kt_stream.get("offers") or []:
+        try:
+            offer_id = int(offer["offer_id"])
+            share = int(offer.get("share", 0))
+        except (KeyError, TypeError, ValueError):
+            continue
+        stream.offers.append(
+            StreamOffer(
+                offer_id=offer_id,
+                offer_name=offer_names.get(offer_id, str(offer_id)),
+                current_share=share,
+                synced_share=share,
+                is_pinned=False,
+                status=OfferStatus.active,
+                synced_status=OfferStatus.active,
+            )
+        )
+    campaign.streams.append(stream)
+    return stream
+
+
+async def fetch_all_from_kt(db: AsyncSession, client: KeitaroClient) -> dict[str, int]:
+    """Import / refresh **all** campaigns from Keitaro (bulk "Fetch All").
+
+    * ``GET /campaigns`` then, per campaign, ``GET /campaigns/{id}/streams``.
+    * A campaign missing locally (by ``keitaro_id``) is created with its streams
+      and offers (active, ``current = synced = share``).
+    * A clean local campaign (not ``is_deleted``, no dirty streams) is refreshed
+      from the server (same rules as :func:`fetch_streams`).
+    * A campaign with unsaved local edits (dirty) or pending delete
+      (``is_deleted``) is **skipped** and counted, never overwritten.
+    * A per-campaign 404 (deleted upstream between the two calls) is skipped.
+
+    Returns ``{campaigns_fetched, streams_fetched, campaigns_skipped}``. Any other
+    Keitaro error rolls back and propagates (-> redacted 502).
+    """
+
+    kt_campaigns = await client.list_campaigns()
+    offer_names = await _safe_offer_names(client)
+
+    # Index existing local campaigns by their Keitaro id (only pushed ones have
+    # a non-null keitaro_id; drafts are never matched to a server campaign).
+    stmt = select(Campaign).options(
+        selectinload(Campaign.streams).selectinload(Stream.offers)
+    )
+    existing = (await db.execute(stmt)).scalars().all()
+    local_by_kt: dict[int, Campaign] = {
+        c.keitaro_id: c for c in existing if c.keitaro_id is not None
+    }
+
+    campaigns_fetched = 0
+    streams_fetched = 0
+    campaigns_skipped = 0
+
+    try:
+        for kt_campaign in kt_campaigns:
+            try:
+                kt_id = int(kt_campaign["id"])
+            except (KeyError, TypeError, ValueError):
+                continue
+
+            try:
+                kt_streams = await client.get_campaign_streams(kt_id)
+            except KeitaroNotFound:
+                # Deleted upstream between list and streams read: skip it.
+                continue
+            except KeitaroAPIError:
+                raise
+
+            local = local_by_kt.get(kt_id)
+
+            if local is None:
+                # Brand-new campaign: create it + its streams/offers locally.
+                campaign = _build_local_campaign(kt_campaign)
+                for kt_stream in kt_streams:
+                    if "id" not in kt_stream:
+                        continue
+                    _build_local_stream(campaign, kt_stream, offer_names)
+                db.add(campaign)
+                campaigns_fetched += 1
+                streams_fetched += len(campaign.streams)
+                continue
+
+            # Existing local campaign: never clobber unsaved edits / pending
+            # deletes — skip but count them.
+            if local.is_deleted or campaign_is_dirty(local):
+                campaigns_skipped += 1
+                continue
+
+            # Clean record: refresh streams/offers from the server.
+            kt_by_id = {
+                int(kt_stream["id"]): kt_stream
+                for kt_stream in kt_streams
+                if "id" in kt_stream
+            }
+            for stream in local.streams:
+                kt_stream = kt_by_id.get(stream.keitaro_id)
+                if kt_stream is None:
+                    continue
+                await _apply_kt_to_stream(db, stream, kt_stream, offer_names)
+                stream.is_dirty = False
+                streams_fetched += 1
+            campaigns_fetched += 1
+
+        await _commit(db)
+    except KeitaroAPIError:
+        await _rollback(db)
+        raise
+    except Exception:
+        await _rollback(db)
+        raise
+
+    return {
+        "campaigns_fetched": campaigns_fetched,
+        "streams_fetched": streams_fetched,
+        "campaigns_skipped": campaigns_skipped,
+    }

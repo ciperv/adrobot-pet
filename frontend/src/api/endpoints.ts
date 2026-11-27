@@ -4,6 +4,7 @@ import type {
   CancelCampaignResponse,
   CreateCampaignPayload,
   DomainRef,
+  FetchAllResponse,
   GroupRef,
   HealthResponse,
   OfferRef,
@@ -79,4 +80,20 @@ export const endpoints = {
       `/api/v1/campaigns/${campaignId}/cancel`,
       {},
     ),
+
+  // Push the whole campaign (materialise a draft + push all dirty streams, or
+  // flush a pending delete to Keitaro). Returns the updated campaign, or
+  // `{ deleted: true }` when the campaign no longer exists.
+  pushAll: (campaignId: number) =>
+    api.post<CancelCampaignResponse>(`/api/v1/campaigns/${campaignId}/push`, {}),
+
+  // Mark a campaign for deletion locally (PENDING DELETE). A pushed campaign
+  // returns the updated campaign (`is_deleted: true`); a never-pushed draft is
+  // removed immediately and returns `{ deleted: true }`.
+  deleteCampaign: (campaignId: number) =>
+    api.del<CancelCampaignResponse>(`/api/v1/campaigns/${campaignId}`),
+
+  // Fetch every Keitaro campaign + its streams into the local DB.
+  fetchAll: () =>
+    api.post<FetchAllResponse>("/api/v1/campaigns/fetch-all", {}),
 };

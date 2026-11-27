@@ -163,3 +163,13 @@ class KeitaroClient:
         self, stream_id: int, payload: dict[str, Any]
     ) -> dict[str, Any]:
         return await self._put(f"/streams/{stream_id}", json=payload)
+
+    async def delete_campaign(self, campaign_id: int) -> Any:
+        """Archive/delete a campaign in Keitaro (``DELETE /campaigns/{id}``).
+
+        The Admin API archives the campaign and returns ``200`` even when it is
+        already gone, so a :class:`KeitaroNotFound` is not normally raised here;
+        callers still treat it as "already deleted" defensively.
+        """
+
+        return await self._request("DELETE", f"/campaigns/{campaign_id}")

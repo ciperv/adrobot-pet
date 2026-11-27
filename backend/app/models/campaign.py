@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, Integer, String, func
+from sqlalchemy import Boolean, DateTime, Integer, String, func, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -29,6 +29,15 @@ class Campaign(Base):
     domain_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     group_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     traffic_source_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Deferred-delete flag: a pushed campaign is not removed from Keitaro the
+    # moment the user clicks "Delete". Instead it is marked ``is_deleted=True``
+    # (PENDING DELETE) locally and only purged on the next "Push All" (which
+    # issues the upstream ``DELETE`` and drops the local row). Cancel/Discard
+    # restores it (``is_deleted=False``). Never-pushed drafts are deleted
+    # immediately and never carry this flag.
+    is_deleted: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

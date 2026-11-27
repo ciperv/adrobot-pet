@@ -1,4 +1,4 @@
-import type { Campaign, OfferRef, StreamOffer } from "../api";
+import type { Campaign, OfferRef, Stream, StreamOffer } from "../api";
 import { Button } from "./Button";
 import { StreamCard } from "./StreamCard";
 
@@ -7,14 +7,16 @@ interface StreamEditorProps {
   offers: OfferRef[];
   offersLoading: boolean;
   isPending: (key: string) => boolean;
-  onAddOffer: (streamId: number, offer: OfferRef) => Promise<boolean>;
-  onShareChange: (offer: StreamOffer, share: number) => void;
-  onTogglePin: (offer: StreamOffer) => void;
-  onRemove: (offer: StreamOffer) => void;
-  onBringBack: (offer: StreamOffer) => void;
-  onPush: (streamId: number) => void;
-  onCancel: (streamId: number) => void;
+  onAddOffer: (stream: Stream, offer: OfferRef) => Promise<boolean>;
+  onShareChange: (stream: Stream, offer: StreamOffer, share: number) => void;
+  onTogglePin: (stream: Stream, offer: StreamOffer) => void;
+  onRemove: (stream: Stream, offer: StreamOffer) => void;
+  onBringBack: (stream: Stream, offer: StreamOffer) => void;
+  onPush: (stream: Stream) => void;
+  onCancel: (stream: Stream) => void;
+  onPushAll: (campaign: Campaign) => void;
   onCancelCampaign: (campaign: Campaign) => void;
+  onDelete: (campaign: Campaign) => void;
 }
 
 export function StreamEditor({
@@ -29,16 +31,32 @@ export function StreamEditor({
   onBringBack,
   onPush,
   onCancel,
+  onPushAll,
   onCancelCampaign,
+  onDelete,
 }: StreamEditorProps) {
   const streams = campaign?.streams ?? [];
   const isDraft = campaign != null && campaign.keitaro_id == null;
-  // Campaign-level discard is available for a dirty draft or any dirty stream.
+  // Campaign-level discard is available for a pending-delete campaign, a dirty
+  // draft, or any dirty stream (backend restores a pending-delete campaign).
   const canDiscardCampaign =
     campaign != null &&
-    (campaign.keitaro_id == null || streams.some((s) => s.is_dirty));
+    (campaign.is_deleted ||
+      campaign.keitaro_id == null ||
+      streams.some((s) => s.is_dirty));
   const discardingCampaign =
     campaign != null && isPending(`cancelCampaign:${campaign.id}`);
+  // Push All is available for a pending-delete campaign, a draft, or any dirty
+  // stream — i.e. whenever there is something to flush to Keitaro.
+  const canPushAll =
+    campaign != null &&
+    (campaign.is_deleted ||
+      campaign.keitaro_id == null ||
+      streams.some((s) => s.is_dirty));
+  const pushingAll =
+    campaign != null && isPending(`pushAll:${campaign.id}`);
+  const deleting =
+    campaign != null && isPending(`deleteCampaign:${campaign.id}`);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col rounded-xl border border-panel-border bg-panel p-4">
@@ -62,7 +80,12 @@ export function StreamEditor({
         </div>
         {campaign && (
           <div className="flex items-center gap-2">
-            {isDraft && (
+            {campaign.is_deleted && (
+              <span className="rounded-full border border-red-500/40 bg-red-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-red-400">
+                Pending Delete
+              </span>
+            )}
+            {isDraft && !campaign.is_deleted && (
               <span className="rounded-full border border-dirty/40 bg-dirty/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-dirty">
                 Draft
               </span>
@@ -71,7 +94,21 @@ export function StreamEditor({
               {campaign.name}
             </span>
             <Button
+              variant="primary"
+              onClick={() => onPushAll(campaign)}
+              disabled={!canPushAll || pushingAll || discardingCampaign}
+            >
+              {pushingAll ? "Pushing…" : "Push All to KT"}
+            </Button>
+            <Button
               variant="danger"
+              onClick={() => onDelete(campaign)}
+              disabled={deleting}
+            >
+              Delete
+            </Button>
+            <Button
+              variant="secondary"
               onClick={() => onCancelCampaign(campaign)}
               disabled={!canDiscardCampaign || discardingCampaign}
             >
@@ -94,13 +131,13 @@ export function StreamEditor({
               offers={offers}
               offersLoading={offersLoading}
               isPending={isPending}
-              onAddOffer={(offer) => onAddOffer(stream.id, offer)}
-              onShareChange={onShareChange}
-              onTogglePin={onTogglePin}
-              onRemove={onRemove}
-              onBringBack={onBringBack}
-              onPush={() => onPush(stream.id)}
-              onCancel={() => onCancel(stream.id)}
+              onAddOffer={(offer) => onAddOffer(stream, offer)}
+              onShareChange={(offer, share) => onShareChange(stream, offer, share)}
+              onTogglePin={(offer) => onTogglePin(stream, offer)}
+              onRemove={(offer) => onRemove(stream, offer)}
+              onBringBack={(offer) => onBringBack(stream, offer)}
+              onPush={() => onPush(stream)}
+              onCancel={() => onCancel(stream)}
             />
           ))
         )}

@@ -25,6 +25,7 @@
    * `alias: str | None`
    * `geo: list[str]` (JSONB / JSON массив кодов стран, например `["MX", "AU", "RO"]`)
    * `domain_id: int | None`, `group_id: int | None`, `traffic_source_id: int | None`
+   * `is_deleted: bool` (флаг **отложенного удаления** / PENDING DELETE; `default=False`, `server_default=text("false")`, `nullable=False`. Запушенная кампания при `DELETE` лишь помечается `is_deleted=True` без вызова Keitaro; реальный `DELETE /campaigns/{keitaro_id}` + удаление локально — при следующем `Push All`; `Cancel` снимает флаг и восстанавливает из живого сервера.)
    * `created_at: datetime`
 2. **`Stream`:**
    * `id: int` (локальный PK)
@@ -82,17 +83,33 @@
      * Если `campaign.keitaro_id is None`: кампания целиком удаляется (cascade), ответ `{"detail":"Draft campaign discarded","deleted":true}`.
      * Иначе: `GET /campaigns/{keitaro_id}/streams` и перезапись всех локальных потоков/офферов из живого сервера (те же правила, `is_pinned=False`, `is_dirty=False`).
      * Ошибка Keitaro при cancel-запушенного → `502`, локальных изменений нет.
-  6. **Push to KT (`POST /streams/{stream_id}/push`, ЕДИНСТВЕННЫЙ путь записи в Keitaro):**
+  6. **Push to KT (поток, `POST /streams/{stream_id}/push`, запись ОДНОГО потока):**
      * Загрузить поток + кампанию (`selectinload`). Собрать payload из **локального** черновика.
-     * Если `campaign.keitaro_id is None`: сначала `POST /campaigns` (сохранённые name/alias/type/cost/domain/group/traffic_source), проставить `campaign.keitaro_id`. Затем для каждого потока кампании с `keitaro_id is None` — `POST /streams` (stream1 → redirect + country(geo) фильтр на `https://google.com`; stream2 → landings + его active-офферы), проставить `stream.keitaro_id`. (Первый Push материализует кампанию + оба потока на сервере.)
-     * Для целевого потока: `PUT /streams/{keitaro_id}` с его текущими active-офферами (`current_share`) (для stream1 — redirect-конфиг).
-     * На успехе: у пушившегося потока `synced_share=current_share`, `synced_status=status`, `is_dirty=False`; у только что созданных соседних потоков тоже `is_dirty=False` и `synced_*=current`. Коммит; reload; `CampaignOut`.
+     * Если `campaign.keitaro_id is None` (DRAFT): `POST /campaigns` (сохранённые name/alias/type/cost/domain/group/traffic_source), проставить `campaign.keitaro_id`. Затем `POST /streams` **ТОЛЬКО для целевого потока** (stream1 → redirect + country(geo) фильтр на `https://google.com`; stream2 → landings + его active-офферы), проставить `target.keitaro_id`. **Соседний поток остаётся локальным черновиком** (`keitaro_id=None`, `is_dirty=True`).
+     * Если `campaign.keitaro_id != None`: строго `PUT /streams/{target.keitaro_id}` целевого потока. Соседние потоки НЕ трогаются. Старый цикл «создать все недостающие соседние потоки» из поточечного пути удалён.
+     * На успехе: у целевого потока `synced_share=current_share`, `synced_status=status`, `is_dirty=False`. Коммит; reload; `CampaignOut`.
      * При **любой** ошибке Keitaro: rollback (без частичного коммита `keitaro_id`), `is_dirty` остаётся `True`, поднимается `KeitaroAPIError` → `502` (redacted).
-     * Если `keitaro_id` уже есть: только `PUT` (без create).
-  7. **Fetch Streams from KT:** остаётся как есть (живое чтение `GET /campaigns/{keitaro_campaign_id}/streams`):
+  7. **Push All (кампания, `POST /campaigns/{campaign_id}/push` → `CampaignOut` или `{deleted:true}`):**
+     * Если `campaign.is_deleted is True`: `DELETE /campaigns/{keitaro_id}` в Keitaro (404 игнорируется через `KeitaroNotFound`), затем `DELETE` кампании из локальной БД; ответ `{"detail":"Campaign #N deleted from Keitaro","deleted":true}`.
+     * Иначе если `campaign.keitaro_id is None` (DRAFT): `POST /campaigns` + `POST /streams` для **ВСЕХ** потоков; проставить `keitaro_id`; у всех `is_dirty=False` + `synced_*=current`.
+     * Иначе (уже в KT): для **каждого** потока с `is_dirty=True` — `PUT /streams/{keitaro_id}` (или `POST`, если сосед ещё черновик); `is_dirty=False` + `synced_*=current`. Чистые не трогаются.
+     * Одна транзакция; ошибка Keitaro → rollback + `502`. Reload; `CampaignOut`.
+  8. **Delete (кампания, отложенное, `DELETE /campaigns/{campaign_id}`):**
+     * Если `campaign.keitaro_id is None` (DRAFT): кампания удаляется из локальной БД немедленно, ответ `{"detail":"Draft campaign deleted","deleted":true}`.
+     * Иначе: `campaign.is_deleted=True` + потоки помечаются `is_dirty=True` (колонки `campaign.is_dirty` нет — dirty выводится из потоков). Keitaro НЕ вызывается. Коммит; reload; `CampaignOut` (с `is_deleted=true`).
+     * `Cancel` кампании с `is_deleted=True` **восстанавливает** её: в начале `cancel_campaign` флаг снимается (`is_deleted=False`) и выполняется путь живого чтения.
+  9. **Fetch Streams from KT:** остаётся как есть (живое чтение `GET /campaigns/{keitaro_campaign_id}/streams`):
      * Существующие в KT офферы обновляет/создаёт как `active` (`synced_share = current_share = share_from_kt`).
      * Офферы, которые в локальной БД были `active`, но пропали из ответа KT, переводит в `status = "removed"`, `synced_status = "removed"`, `current_share = 0`, `synced_share = 0`.
      * Сбрасывает `stream.is_dirty = False`.
+  10. **Fetch All from KT (`POST /campaigns/fetch-all` → JSON-сводка):**
+      * `GET /campaigns`, затем для каждой кампании `GET /campaigns/{id}/streams` (с офферами).
+      * Кампании нет локально (по `keitaro_id`) → создать (keitaro_id, name, alias, geo=[], `is_dirty=False`, `is_deleted=False`) + потоки (keitaro_id, name, position, schema, `is_dirty=False`) + офферы (active, `current=synced=share`, `synced_status=active`).
+      * Кампания есть локально и она **чистая** (не `is_deleted`, не dirty) → обновить потоки/офферы (те же правила, что `fetch_streams`).
+      * Есть несохранённые правки (`is_dirty`) или `is_deleted` → НЕ перезаписывать, пропустить (засчитать в skipped).
+      * Вернуть `{campaigns_fetched, streams_fetched, campaigns_skipped}`. 404 по одной кампании пропускается без ошибки. Любая другая ошибка Keitaro → `502` (redacted).
+
+> **Логирование ID:** ни ответ API, ни сообщение об ошибке сервиса не ссылаются на внутренний локальный `stream.id` (PK). Где нужна человеко-читаемая метка — `stream.name` + позиция + keitaro_id: `f'"{stream.name}" (POS {stream.position}, KT #{stream.keitaro_id})'` или `'... (POS n, DRAFT)'`, если `keitaro_id is None`.
 
 ---
 

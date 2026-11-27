@@ -92,5 +92,7 @@ class CampaignOut(BaseModel):
     domain_id: int | None
     group_id: int | None
     traffic_source_id: int | None
+    # Deferred-delete (PENDING DELETE) flag, see ``Campaign.is_deleted``.
+    is_deleted: bool
     created_at: datetime
     streams: list[StreamOut] = Field(default_factory=list)

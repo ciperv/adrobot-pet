@@ -1,0 +1,132 @@
+"""Thin async wrapper around the Keitaro Admin API v1.
+
+The base URL (including the ``/admin_api/v1`` suffix) and the API key are read
+from settings by the caller. The API key is only ever placed in the ``Api-Key``
+request header; it is never logged, stored on the instance in plain text beyond
+the header, or included in error messages.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import httpx
+
+
+class KeitaroAPIError(Exception):
+    """Raised when the Keitaro API returns an error or is unreachable."""
+
+    def __init__(self, status_code: int, message: str, resource: str = "") -> None:
+        self.status_code = status_code
+        self.message = message
+        self.resource = resource
+        location = f" [{resource}]" if resource else ""
+        super().__init__(f"Keitaro API error {status_code}{location}: {message}")
+
+
+class KeitaroClient:
+    """Async client for the subset of the Keitaro Admin API we need."""
+
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        *,
+        timeout: float = 30.0,
+    ) -> None:
+        self._base_url = base_url.rstrip("/")
+        self._client = httpx.AsyncClient(
+            base_url=self._base_url,
+            headers={
+                "Api-Key": api_key,
+                "Accept": "application/json",
+            },
+            timeout=timeout,
+        )
+
+    async def aclose(self) -> None:
+        """Close the underlying HTTP connection pool."""
+
+        await self._client.aclose()
+
+    # ------------------------------------------------------------------ #
+    # Low-level helpers
+    # ------------------------------------------------------------------ #
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json: Any | None = None,
+    ) -> Any:
+        try:
+            response = await self._client.request(
+                method, path, params=params, json=json
+            )
+        except httpx.HTTPError as exc:  # network / timeout / protocol error
+            raise KeitaroAPIError(0, f"network error: {exc}", path) from exc
+
+        if response.status_code >= 400:
+            # NOTE: never interpolate request headers (they carry the API key).
+            raise KeitaroAPIError(
+                response.status_code, response.text[:500], path
+            )
+
+        if not response.content:
+            return None
+        return response.json()
+
+    async def _get(self, path: str, params: dict[str, Any] | None = None) -> Any:
+        return await self._request("GET", path, params=params)
+
+    async def _post(self, path: str, json: Any | None = None) -> Any:
+        return await self._request("POST", path, json=json)
+
+    async def _put(self, path: str, json: Any | None = None) -> Any:
+        return await self._request("PUT", path, json=json)
+
+    async def _delete(self, path: str) -> Any:
+        return await self._request("DELETE", path)
+
+    # ------------------------------------------------------------------ #
+    # Reference dictionaries
+    # ------------------------------------------------------------------ #
+    async def get_offers(self) -> list[dict[str, Any]]:
+        return await self._get("/offers")
+
+    async def get_domains(self) -> list[dict[str, Any]]:
+        return await self._get("/domains")
+
+    async def get_groups(self) -> list[dict[str, Any]]:
+        return await self._get("/groups")
+
+    async def get_traffic_sources(self) -> list[dict[str, Any]]:
+        return await self._get("/traffic_sources")
+
+    # ------------------------------------------------------------------ #
+    # Campaigns & streams
+    # ------------------------------------------------------------------ #
+    async def list_campaigns(self) -> list[dict[str, Any]]:
+        return await self._get("/campaigns")
+
+    async def create_campaign(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return await self._post("/campaigns", json=payload)
+
+    async def delete_campaign(self, campaign_id: int) -> Any:
+        """Move a campaign to the archive (best-effort cleanup)."""
+
+        return await self._delete(f"/campaigns/{campaign_id}")
+
+    async def create_stream(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return await self._post("/streams", json=payload)
+
+    async def get_campaign_streams(
+        self, campaign_id: int
+    ) -> list[dict[str, Any]]:
+        return await self._get(f"/campaigns/{campaign_id}/streams")
+
+    async def update_stream(
+        self, stream_id: int, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        return await self._put(f"/streams/{stream_id}", json=payload)

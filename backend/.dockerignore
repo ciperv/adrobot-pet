@@ -1,0 +1,12 @@
+# Local development only — never commit real secrets.
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.log
+.env
+.env.*
+!.env.example

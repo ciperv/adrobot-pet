@@ -1,0 +1,45 @@
+"""``Stream`` ORM model."""
+
+from __future__ import annotations
+
+from sqlalchemy import Boolean, ForeignKey, Integer, String, text
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.models.base import Base
+
+
+class Stream(Base):
+    """A Keitaro flow (stream) belonging to a campaign."""
+
+    __tablename__ = "streams"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    campaign_id: Mapped[int] = mapped_column(
+        ForeignKey("campaigns.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    keitaro_id: Mapped[int] = mapped_column(
+        Integer, unique=True, index=True, nullable=False
+    )
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    position: Mapped[int] = mapped_column(Integer, nullable=False)
+    schema: Mapped[str] = mapped_column(String(32), nullable=False)
+    is_dirty: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False
+    )
+
+    campaign: Mapped["Campaign"] = relationship(  # noqa: F821
+        back_populates="streams"
+    )
+    offers: Mapped[list["StreamOffer"]] = relationship(  # noqa: F821
+        back_populates="stream",
+        cascade="all, delete-orphan",
+        lazy="selectin",
+    )
+
+    def __repr__(self) -> str:  # pragma: no cover - debug helper
+        return (
+            f"<Stream id={self.id} keitaro_id={self.keitaro_id} "
+            f"position={self.position} schema={self.schema!r}>"
+        )

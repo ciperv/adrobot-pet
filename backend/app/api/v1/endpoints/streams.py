@@ -53,10 +53,18 @@ async def _load_campaign(db: AsyncSession, campaign_id: int) -> Campaign:
     return campaign
 
 
-def _map_share_error() -> HTTPException:
+def _map_share_error(exc: ShareCalculationError | None = None) -> HTTPException:
+    # ``ShareCalculationError`` messages are pure weight-math text (never the
+    # API key), so they are safe to surface verbatim and tell the user exactly
+    # which constraint was violated.
+    detail = (
+        str(exc)
+        if exc is not None and str(exc)
+        else "The requested weights are mathematically impossible."
+    )
     return HTTPException(
         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-        detail="The requested weights are mathematically impossible.",
+        detail=detail,
     )
 
 
@@ -85,7 +93,7 @@ async def add_offer_endpoint(
             db, stream, offer_id=payload.offer_id, offer_name=payload.offer_name
         )
     except ShareCalculationError as exc:
-        raise _map_share_error() from exc
+        raise _map_share_error(exc) from exc
 
 
 @router.post(
@@ -112,7 +120,7 @@ async def remove_offer_endpoint(
             status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
         ) from exc
     except ShareCalculationError as exc:
-        raise _map_share_error() from exc
+        raise _map_share_error(exc) from exc
 
 
 @router.post(
@@ -139,7 +147,7 @@ async def bring_back_offer_endpoint(
             status_code=status.HTTP_409_CONFLICT, detail=str(exc)
         ) from exc
     except ShareCalculationError as exc:
-        raise _map_share_error() from exc
+        raise _map_share_error(exc) from exc
 
 
 @router.patch(
@@ -173,7 +181,7 @@ async def patch_offer_endpoint(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
         ) from exc
     except ShareCalculationError as exc:
-        raise _map_share_error() from exc
+        raise _map_share_error(exc) from exc
 
 
 # --------------------------------------------------------------------------- #

@@ -9,6 +9,38 @@
 
 const BASE_URL = (import.meta.env.VITE_API_URL ?? "").replace(/\/$/, "");
 
+// Extract a human-readable message from a FastAPI error body.
+//
+// FastAPI returns `{ "detail": "..." }` for HTTPException and
+// `{ "detail": [ { "loc": [...], "msg": "...", "type": "..." }, ... ] }` for
+// 422 validation errors. We flatten both shapes into a single string so the
+// activity console can show the backend's own explanation (e.g. share math is
+// impossible) instead of a raw status code.
+export function extractErrorDetail(body: unknown, fallback: string): string {
+  if (body && typeof body === "object") {
+    const detail = (body as { detail?: unknown }).detail;
+    if (typeof detail === "string" && detail.trim() !== "") {
+      return detail;
+    }
+    if (Array.isArray(detail)) {
+      const msgs = detail
+        .map((item) => {
+          if (item && typeof item === "object" && "msg" in item) {
+            return String((item as { msg: unknown }).msg);
+          }
+          return JSON.stringify(item);
+        })
+        .filter((m) => m.length > 0);
+      if (msgs.length > 0) {
+        return msgs.join("; ");
+      }
+    } else if (detail != null) {
+      return JSON.stringify(detail);
+    }
+  }
+  return fallback;
+}
+
 export class ApiError extends Error {
   readonly status: number;
 
@@ -34,12 +66,8 @@ async function request<T>(
   if (!res.ok) {
     let detail = res.statusText;
     try {
-      const body = (await res.json()) as { detail?: unknown };
-      if (body && typeof body.detail === "string") {
-        detail = body.detail;
-      } else if (body && body.detail != null) {
-        detail = JSON.stringify(body.detail);
-      }
+      const body = (await res.json()) as unknown;
+      detail = extractErrorDetail(body, res.statusText);
     } catch {
       // Non-JSON error body; keep statusText.
     }

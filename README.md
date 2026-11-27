@@ -1,0 +1,391 @@
+# Keitaro Wrapper
+
+Обёртка (wrapper) над рекламным трекером **Keitaro** для автоматизированного
+создания кампаний и интерактивного управления весами офферов с двусторонней
+синхронизацией. Локальная база данных служит «черновиком», а изменения
+отправляются в Keitaro только по явному действию пользователя.
+
+Репозиторий состоит из двух частей:
+
+- **`backend/`** — FastAPI + async SQLAlchemy 2.0 + PostgreSQL 16 + Alembic.
+- **`frontend/`** — React 18 + Vite + TypeScript + TailwindCSS.
+
+---
+
+## Содержание
+
+1. [Архитектура проекта](#1-архитектура-проекта)
+2. [Схема базы данных](#2-схема-базы-данных)
+3. [Настройка `.env`](#3-настройка-env)
+4. [Запуск через Docker Compose](#4-запуск-через-docker-compose)
+5. [Локальный запуск без Docker](#5-локальный-запуск-без-docker)
+6. [Команды миграций](#6-команды-миграций)
+7. [Алгоритм расчёта весов](#7-алгоритм-расчёта-весов-share_calculator)
+8. [Двусторонняя синхронизация](#8-двусторонняя-синхронизация)
+9. [API-эндпоинты](#9-api-эндпоинты)
+10. [Безопасность](#10-безопасность)
+
+---
+
+## 1. Архитектура проекта
+
+```
+┌────────────────┐      HTTP (JSON)      ┌──────────────────┐     Admin API v1     ┌───────────┐
+│  frontend      │ ───────────────────▶  │     backend      │ ───────────────────▶ │  Keitaro  │
+│  React/Vite/TS │ ◀───────────────────  │  FastAPI (async) │ ◀─────────────────── │  (трекер) │
+│  TailwindCSS   │      /api/v1          └────────┬─────────┘                      └───────────┘
+└────────────────┘                                 │ asyncpg
+                                                   ▼
+                                            ┌──────────────┐
+                                            │ PostgreSQL 16│
+                                            └──────────────┘
+```
+
+### Backend
+
+- **FastAPI** — веб-фреймворк (асинхронные эндпоинты, Pydantic v2-схемы).
+- **async SQLAlchemy 2.0** + **asyncpg** — асинхронный доступ к БД.
+- **PostgreSQL 16** — хранилище локального «черновика» кампаний.
+- **Alembic** — миграции схемы БД.
+- **httpx** — асинхронный клиент Keitaro Admin API.
+- **KeitaroClient** — тонкая обёртка над Admin API v1 (ключ только в заголовке
+  `Api-Key`).
+- **TTLCache** — in-memory кэш справочников Keitaro (TTL 60 с, coalescing
+  параллельных промахов через `asyncio.Lock` на каждый ключ).
+
+Структура `backend/`:
+
+```
+backend/
+  app/
+    main.py              # фабрика FastAPI + lifespan (клиент Keitaro, кэш) + глобальные обработчики ошибок
+    core/config.py       # pydantic-settings (SecretStr для ключа, CORS)
+    core/database.py     # async engine, async_sessionmaker, зависимость get_db
+    models/              # Campaign, Stream, StreamOffer (Base в base.py)
+    schemas/             # Pydantic v2 request/response модели
+    api/v1/              # роутеры: health, keitaro, campaigns, streams
+    services/            # KeitaroClient, TTLCache, campaign_service (Модуль 1),
+                         #   share_calculator (чистая математика весов),
+                         #   editor_service (Модуль 2)
+  tests/                 # pytest-тесты (share_calculator + error_handling)
+  alembic/               # async env.py + versions/
+  alembic.ini
+  pytest.ini
+  Dockerfile
+  requirements.txt
+```
+
+### Frontend
+
+React 18 + Vite + TypeScript + TailwindCSS. Вся визуальная система — в стиле
+`TelegramHubRouter` (тёмная палитра `#0A0A0A`/`#111111`, изумрудный акцент
+`#10B981`, янтарная подсветка несохранённых изменений `#F59E0B`). Запросы к
+`/api` проксируются через `vite.config.ts` на `http://backend:8000` (с
+фоллбэком на `VITE_API_URL` / `http://localhost:8000` при запуске вне Docker).
+
+---
+
+## 2. Схема базы данных
+
+Три таблицы (SQLAlchemy 2.0, `Base` — декларативный). Связь — «один ко многим»
+с каскадным удалением (`ondelete="CASCADE"`).
+
+### `campaigns` (модель `Campaign`)
+
+Зеркало кампании Keitaro, отредактированное локально.
+
+| Поле | Тип | Описание |
+| --- | --- | --- |
+| `id` | `int` PK | Локальный первичный ключ. |
+| `keitaro_id` | `int` unique, indexed | ID кампании в Keitaro. |
+| `name` | `str` | Имя кампании. |
+| `alias` | `str \| None` | URL-безопасный алиас (slug + 6 hex). |
+| `geo` | `JSONB` (`list[str]`) | Массив кодов стран, например `["MX", "AU", "RO"]`. |
+| `domain_id` | `int \| None` | ID домена Keitaro. |
+| `group_id` | `int \| None` | ID группы кампаний. |
+| `traffic_source_id` | `int \| None` | ID источника трафика. |
+| `created_at` | `datetime` (tz) | Время создания (`server_default=now()`). |
+
+### `streams` (модель `Stream`)
+
+Поток (flow) кампании.
+
+| Поле | Тип | Описание |
+| --- | --- | --- |
+| `id` | `int` PK | Локальный первичный ключ. |
+| `campaign_id` | `int` FK → `campaigns.id` | Владелец-кампания (`CASCADE`). |
+| `keitaro_id` | `int` unique, indexed | ID потока в Keitaro. |
+| `name` | `str` | Имя потока. |
+| `position` | `int` | Позиция (`1` или `2`). |
+| `schema` | `str` | `"redirect"` или `"landings"`. |
+| `is_dirty` | `bool` | Флаг несохранённых изменений (в UI — янтарный, активны `Push`/`Cancel`). |
+
+### `stream_offers` (модель `StreamOffer`)
+
+Оффер внутри потока с локальным и синхронизированным весом.
+
+| Поле | Тип | Описание |
+| --- | --- | --- |
+| `id` | `int` PK | Локальный первичный ключ. |
+| `stream_id` | `int` FK → `streams.id` | Поток-владелец (`CASCADE`). |
+| `offer_id` | `int` | ID оффера в Keitaro. |
+| `offer_name` | `str` | Отображаемое имя оффера. |
+| `current_share` | `int` | Текущий вес в черновике (`0..100`). |
+| `synced_share` | `int` | Последний вес, подтверждённый в Keitaro (`0`, если ещё не пушился). |
+| `is_pinned` | `bool` | Закреплён ли вес (Pin). |
+| `status` | `Enum("active","removed")` | Текущий статус в черновике. |
+| `synced_status` | `Enum \| None` | Подтверждённый статус; `None` = добавлен локально и ни разу не пушился. |
+
+---
+
+## 3. Настройка `.env`
+
+В корне проекта должен лежать файл `.env` (он в `.gitignore` и **никогда** не
+коммитится). За основу берётся `.env.example`:
+
+```sh
+cp .env.example .env
+```
+
+Переменные окружения:
+
+| Переменная | Назначение |
+| --- | --- |
+| `KEITARO_API_URL` | Базовый URL Admin API Keitaro **включая** суффикс `/admin_api/v1`. |
+| `KEITARO_API_KEY` | Ключ Admin API. Хранится как `SecretStr`, передаётся только в заголовке `Api-Key`. |
+| `DATABASE_URL` | DSN БД: `postgresql+asyncpg://postgres:postgres@db:5432/keitaro_wrapper`. |
+| `BACKEND_CORS_ORIGINS` | Разрешённые браузерные origin'ы через запятую. |
+| `VITE_API_URL` | (Опционально) явный базовый URL API для локального запуска фронтенда вне Docker. |
+
+> ⚠️ **ВНИМАНИЕ:** не коммитьте `.env` и не публикуйте реальный
+> `KEITARO_API_KEY` ни в логах, ни в тикетах, ни в скриншотах. Файл `.env`
+> исключён из git и из build-контекста Docker; секреты подставляются в
+> рантайме через `env_file` в `docker-compose.yml`.
+
+---
+
+## 4. Запуск через Docker Compose
+
+Из корня репозитория:
+
+```sh
+docker compose up --build
+```
+
+Что происходит:
+
+1. Сервис **`db`** (PostgreSQL 16) поднимается с healthcheck
+   (`pg_isready -U postgres -d keitaro_wrapper`).
+2. Сервис **`backend`** дожидается healthy-статуса `db`, затем выполняет
+   `alembic upgrade head` и запускает `uvicorn` на порту **8000**.
+3. Сервис **`frontend`** стартует после healthy-бэкенда и публикуется на
+   порту **5173** (внутри контейнера — nginx на 80).
+
+Порты: `8000` (backend), `5173` (frontend), `5432` (postgres). Проверка
+готовности бэкенда: `GET http://localhost:8000/api/v1/health`.
+
+Остановка и удаление томов:
+
+```sh
+docker compose down          # остановить
+docker compose down -v       # остановить + удалить том БД (pgdata)
+```
+
+---
+
+## 5. Локальный запуск без Docker
+
+### Backend
+
+```sh
+cd backend
+python -m venv .venv
+# Windows PowerShell:
+.venv\Scripts\Activate.ps1
+# Linux/macOS:
+# source .venv/bin/activate
+
+pip install -r requirements.txt
+alembic upgrade head
+uvicorn app.main:app --reload --port 8000
+```
+
+Для локального (не-docker) запуска укажите в `.env` `DATABASE_URL` на
+`localhost`, например
+`postgresql+asyncpg://postgres:postgres@localhost:5432/keitaro_wrapper`.
+
+### Frontend
+
+```sh
+cd frontend
+npm install
+npm run dev
+```
+
+Vite поднимается на `http://localhost:5173` и проксирует `/api` на бэкенд.
+При запуске вне Docker можно задать `VITE_API_URL=http://localhost:8000` — **как переменную
+окружения оболочки или в `frontend/.env`** (Vite читает `.env` только из своего каталога
+`frontend/`; значение в корневом `.env` dev-сервер игнорирует). Без неё работает дефолтный
+относительный прокси `/api` → `http://localhost:8000`.
+
+---
+
+## 6. Команды миграций
+
+Выполняются из каталога `backend/` (в venv или внутри контейнера):
+
+```sh
+alembic upgrade head                       # применить все миграции
+alembic downgrade -1                        # откатить одну ревизию назад
+alembic downgrade base                      # откатить всё
+alembic revision --autogenerate -m "msg"    # сгенерировать новую ревизию по моделям
+alembic current                             # текущая ревизия
+alembic history                             # история ревизий
+```
+
+`alembic/env.py` берёт `DATABASE_URL` из настроек приложения (а не из
+`alembic.ini`), поэтому секреты не дублируются в конфиге.
+
+---
+
+## 7. Алгоритм расчёта весов (`share_calculator`)
+
+Чистый, ORM-независимый модуль `app/services/share_calculator.py` (полностью
+покрыт юнит-тестами). Инварианты:
+
+- Сумма `current_share` всех **active**-офферов потока всегда равна **ровно
+  100** (если есть хотя бы один active-оффер).
+- **Закреплённые** офферы (`is_pinned == True`) сохраняют свой вес неизменным.
+- Остаток `remaining = 100 - sum(pinned)` делится **равномерно** (целочисленное
+  деление) между незакреплёнными (`is_pinned == False`) active-офферами.
+- **Остаток от округления** добавляется к **последнему** незакреплённому
+  офферу, чтобы сумма строго равнялась 100.
+
+Пример: закреплён `50`, три незакреплённых → `remaining = 50`, по `16` каждому
+и остаток `2` на последний → `[50, 16, 16, 18]`.
+
+### Краевые случаи
+
+| Ситуация | Поведение |
+| --- | --- |
+| Нет active-офферов | Все веса принудительно `0` (нет деления на ноль). |
+| Один active-оффер (не закреплён) | Получает весь `100`. |
+| Все active закреплены, сумма ≠ 100 | `ShareCalculationError` → **HTTP 422** (ясное сообщение: открепите оффер или поправьте веса). |
+| Сумма закреплённых > 100 | `ShareCalculationError` → **HTTP 422**. |
+| Ручной ввод веса сверх лимита `100 - sum(other pinned)` | По умолчанию **зажимается** (`clamp=True`) до лимита; при `clamp=False` — `ShareCalculationError` → **HTTP 422**. |
+| Отрицательный ручной вес | Зажимается до `0`. |
+
+> **Про ручной ввод:** `recalc` перераспределяет вес *незакреплённых* офферов
+> равномерно, что иначе стёрло бы введённое вручную значение. Поэтому PATCH
+> **автоматически закрепляет** оффер, если передан `current_share` без явного
+> `is_pinned` — тогда введённое значение сохраняется, а остаток делится между
+> остальными незакреплёнными. Чтобы значение, наоборот, перераспределилось,
+> отправьте `{current_share: N, is_pinned: false}` явно.
+
+---
+
+## 8. Двусторонняя синхронизация
+
+Локальная БД — это **черновик**. Ничего не уходит в Keitaro, пока пользователь
+не нажмёт **Push to KT**. Флаг `stream.is_dirty = True` подсвечивает поток с
+несохранёнными изменениями (янтарный в UI).
+
+| Действие | Эндпоинт | Что делает |
+| --- | --- | --- |
+| **Add Offer** | `POST .../offers` | Добавляет новый оффер или восстанавливает `removed` → `active`, пересчитывает веса, `is_dirty = True`. |
+| **Remove Offer** | `POST .../offers/{offer_id}/remove` | Мягкое удаление: `status = removed`, `current_share = 0`, `is_pinned = False`, перераспределяет вес, `is_dirty = True`. |
+| **Bring Back** | `POST .../offers/{offer_id}/bring-back` | Возвращает `removed` → `active`, пересчитывает веса, `is_dirty = True`. |
+| **Pin / Share** | `PATCH .../offers/{offer_id}` | Задаёт `current_share` (валидируется/зажимается) и/или `is_pinned`, пересчитывает, `is_dirty = True`. |
+| **Push to KT** | `POST /streams/{stream_id}/push` | `PUT /streams/{keitaro_id}` с active-офферами и их `current_share`; на успехе `synced_* = current/status`, `is_dirty = False`. При ошибке Keitaro — откат, `is_dirty` остаётся `True`, **HTTP 502**. |
+| **Cancel** | `POST /streams/{stream_id}/cancel` | Откат к `synced_*` (`current_share = synced_share`, `status = synced_status`); строки с `synced_status = None` (добавлены локально, ни разу не пушились) удаляются; `is_dirty = False`. |
+| **Fetch from KT** | `POST /campaigns/{campaign_id}/fetch-streams` | `GET /campaigns/{keitaro_id}/streams` и разбор различий (см. ниже). |
+
+### Логика Fetch from KT (diff)
+
+- Офферы, присутствующие в Keitaro, upsert'ятся как `active` с
+  `synced_share = current_share = share_from_kt`.
+- Новые офферы Keitaro, ещё не отслеживаемые локально, создаются как `active`
+  (имя берётся из кэшированного справочника офферов, иначе — числовой ID).
+- Локальные `active`-офферы, **пропавшие** из ответа Keitaro (удалены вручную в
+  админке), переводятся в `status = removed`, `synced_status = removed`,
+  веса обнуляются.
+- Каждый затронутый поток помечается `is_dirty = False`.
+
+> **Примечание о Cancel и Pin:** в БД нет колонки `synced_pinned`, поэтому
+> Cancel также сбрасывает `is_pinned = False` на всех откатываемых офферах —
+> закрепления являются чисто черновиковым понятием и не переживают Cancel. Это
+> намеренное поведение.
+
+Все мутирующие операции Модуля 2 возвращают **полностью перезагруженную
+`Campaign`** (со вложенными `streams` + `offers`, `selectinload` после
+мутации), чтобы фронтенд мог переприменить всё дерево кампании из одного
+согласованного ответа.
+
+---
+
+## 9. API-эндпоинты
+
+Все пути — с префиксом `/api/v1`.
+
+| Метод | Путь | Описание |
+| --- | --- | --- |
+| `GET` | `/health` | Здоровье сервиса и БД. `200`, когда БД доступна; `503` (`degraded`), когда недоступна. |
+| `GET` | `/keitaro/{resource}` | Прокси кэшированного справочника (`offers`, `domains`, `groups`, `traffic_sources`); `?force_refresh=true` обходит кэш. Неизвестный ресурс → `404`. Ошибка Keitaro → `502`. |
+| `POST` | `/campaigns` | **Модуль 1**: создать кампанию + 2 потока в Keitaro и сохранить локально. `201`. Невалидный geo → `422`; сбой Keitaro → `502`. |
+| `GET` | `/campaigns` | Список локально сохранённых кампаний с вложенными потоками и офферами. |
+| `POST` | `/campaigns/{campaign_id}/streams/{stream_id}/offers` | **Add Offer**. Тело: `{offer_id, offer_name?}`. |
+| `POST` | `/campaigns/{campaign_id}/streams/{stream_id}/offers/{offer_id}/remove` | **Remove Offer** (мягкое удаление). |
+| `POST` | `/campaigns/{campaign_id}/streams/{stream_id}/offers/{offer_id}/bring-back` | **Bring Back** (`removed` → `active`). Конфликт (уже active) → `409`. |
+| `PATCH` | `/campaigns/{campaign_id}/streams/{stream_id}/offers/{offer_id}` | Задать `current_share` и/или `is_pinned`. Тело: `{current_share?, is_pinned?}`. Невозможная математика → `422`. |
+| `POST` | `/streams/{stream_id}/cancel` | **Cancel**: откат к `synced_*`. |
+| `POST` | `/streams/{stream_id}/push` | **Push to KT**: `PUT /streams/{keitaro_id}`. Ошибка Keitaro → `502` (черновик остаётся dirty). |
+| `POST` | `/campaigns/{campaign_id}/fetch-streams` | **Fetch from KT**: синхронизация с живыми потоками Keitaro. Ошибка Keitaro → `502`. |
+
+### Коды ошибок
+
+| Код | Когда |
+| --- | --- |
+| `400` | PATCH без полей (`{}`) либо оффер не принадлежит потоку. |
+| `404` | Кампания/поток не найдены, либо поток не принадлежит указанной кампании, либо неизвестный справочник. |
+| `409` | Операция конфликтует с текущим состоянием (например, Bring Back для уже active-оффера). |
+| `422` | Математика весов невозможна (все закреплены с суммой ≠ 100, превышение лимита) или пустой/невалидный `geo`. |
+| `502` | Любой сбой обращения к Keitaro (сеть, не-2xx ответ). Сообщение безопасно — без ключа и заголовков. |
+| `500` | Непредвиденная ошибка. Возвращается **generic** JSON `{"detail": "Internal server error."}` без стектрейса и внутренних деталей (полный трейсбек пишется только в лог сервера). |
+
+---
+
+## 10. Безопасность
+
+- **Ключ Keitaro только в заголовке `Api-Key`.** `KeitaroClient` подставляет
+  `KEITARO_API_KEY` исключительно в заголовок запроса; он никогда не логируется,
+  не сохраняется в БД и не возвращается в ответах.
+- **`SecretStr`.** В `core/config.py` ключ хранится как `pydantic.SecretStr`, что
+  исключает его случайное попадание в `repr`, логи и трейсбеки. Значение
+  извлекается через `get_secret_value()` только в момент формирования заголовка.
+- **Редакция в ошибках.** Функция `redact()` в `keitaro_client.py` вырезает
+  ключ из текста любой ошибки (включая тело ответа Keitaro и текст сетевых
+  исключений) — даже если апстрим «эхом» вернёт заголовок, ключ не утечёт.
+  Гарантия закреплена тестами в `tests/test_error_handling.py`.
+- **Generic 500.** Глобальный catch-all обработчик в `main.py` возвращает
+  обезличенный `500` без стектрейса; детали — только в логе сервера.
+- **`.env` в `.gitignore`.** Реальный `.env` (и `.env.*`, кроме `.env.example`)
+  исключён из git и из build-контекста Docker; секреты подаются в рантайме через
+  `env_file`.
+- **CORS.** Разрешены только локальные origin'ы (`localhost:5173`,
+  `localhost:3000`) и внутренние docker-адреса.
+
+---
+
+## Тесты
+
+Из каталога `backend/` (с установленными зависимостями):
+
+```sh
+pytest -q
+```
+
+Сюита покрывает чистую математику весов (`share_calculator`) и редакцию секретов
+в ошибках (`error_handling`): базовое деление на 100, фиксацию закреплённых,
+остаток округления на последнем незакреплённом, отклонение «все закреплены с
+суммой ≠ 100», один active-оффер, зажим/отклонение ручного ввода сверх лимита,
+remove/bring-back, а также гарантию отсутствия ключа в сообщениях об ошибках.

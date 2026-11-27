@@ -9,6 +9,7 @@ interface StreamCardProps {
   stream: Stream;
   offers: OfferRef[];
   offersLoading: boolean;
+  isPending: (key: string) => boolean;
   onAddOffer: (offer: OfferRef) => void;
   onShareChange: (offer: StreamOffer, share: number) => void;
   onTogglePin: (offer: StreamOffer) => void;
@@ -22,6 +23,7 @@ export function StreamCard({
   stream,
   offers,
   offersLoading,
+  isPending,
   onAddOffer,
   onShareChange,
   onTogglePin,
@@ -34,8 +36,12 @@ export function StreamCard({
   const dirty = stream.is_dirty;
   const [pickedOffer, setPickedOffer] = useState<OfferRef | null>(null);
 
+  const pushing = isPending(`push:${stream.id}`);
+  const cancelling = isPending(`cancel:${stream.id}`);
+  const adding = isPending(`add:${stream.id}`);
+
   function addPicked() {
-    if (!pickedOffer) {
+    if (!pickedOffer || adding) {
       return;
     }
     onAddOffer(pickedOffer);
@@ -73,16 +79,16 @@ export function StreamCard({
           <Button
             variant="primary"
             onClick={onPush}
-            disabled={!dirty}
+            disabled={!dirty || pushing || cancelling}
           >
-            Push to KT
+            {pushing ? "Pushing…" : "Push to KT"}
           </Button>
           <Button
             variant="secondary"
             onClick={onCancel}
-            disabled={!dirty}
+            disabled={!dirty || cancelling || pushing}
           >
-            Cancel
+            {cancelling ? "Cancelling…" : "Cancel"}
           </Button>
         </div>
       </div>
@@ -90,6 +96,7 @@ export function StreamCard({
       <div className="mt-3">
         <OffersTable
           offers={streamOffers}
+          isPending={isPending}
           onShareChange={onShareChange}
           onTogglePin={onTogglePin}
           onRemove={onRemove}
@@ -110,13 +117,17 @@ export function StreamCard({
           <Button
             variant="secondary"
             onClick={addPicked}
-            disabled={!pickedOffer}
+            disabled={!pickedOffer || adding}
           >
-            Add
+            {adding ? "Adding…" : "Add"}
           </Button>
         </div>
 
-        <RemovedOffers offers={streamOffers} onBringBack={onBringBack} />
+        <RemovedOffers
+          offers={streamOffers}
+          isPending={isPending}
+          onBringBack={onBringBack}
+        />
       </div>
     </div>
   );

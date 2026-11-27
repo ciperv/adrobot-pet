@@ -1,3 +1,3 @@
 export * from "./types";
-export { api, ApiError } from "./client";
+export { api, ApiError, extractErrorDetail } from "./client";
 export { endpoints } from "./endpoints";

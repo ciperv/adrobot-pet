@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  ApiError,
   endpoints,
   type Campaign,
   type CreateCampaignPayload,
@@ -16,8 +17,17 @@ import { CampaignSelector } from "./components/CampaignSelector";
 import { ActivityConsole } from "./components/ActivityConsole";
 import { StreamEditor } from "./components/StreamEditor";
 
+// Turn any thrown value into a clear, user-friendly message for the activity
+// console. ApiError already carries the backend `detail` (extracted in the API
+// client); network failures surface as TypeError from fetch.
 function errorMessage(err: unknown): string {
-  if (err instanceof Error) {
+  if (err instanceof ApiError) {
+    return err.message.trim() !== "" ? err.message : `HTTP ${err.status}`;
+  }
+  if (err instanceof TypeError) {
+    return "Network error — could not reach the backend";
+  }
+  if (err instanceof Error && err.message.trim() !== "") {
     return err.message;
   }
   return String(err);
@@ -40,6 +50,37 @@ function Workspace() {
 
   const [creating, setCreating] = useState(false);
   const [fetching, setFetching] = useState(false);
+
+  // Tracks in-flight editor mutations by a stable key (e.g. `push:3`,
+  // `share:7`) so the matching button/input can be disabled while its request
+  // is running. This prevents double-submits across every operation.
+  const [pending, setPending] = useState<Set<string>>(() => new Set());
+  const isPending = useCallback(
+    (key: string) => pending.has(key),
+    [pending],
+  );
+  const runPending = useCallback(
+    async (key: string, fn: () => Promise<void>) => {
+      setPending((prev) => {
+        const next = new Set(prev);
+        next.add(key);
+        return next;
+      });
+      try {
+        await fn();
+      } finally {
+        setPending((prev) => {
+          if (!prev.has(key)) {
+            return prev;
+          }
+          const next = new Set(prev);
+          next.delete(key);
+          return next;
+        });
+      }
+    },
+    [],
+  );
 
   const checkHealth = useCallback(async () => {
     setConnection("checking");
@@ -183,16 +224,18 @@ function Workspace() {
       if (selectedId == null) {
         return;
       }
-      log(`Adding offer "${offer.name}" (#${offer.id}) to stream #${streamId}…`, "info");
-      try {
-        const updated = await endpoints.addOffer(selectedId, streamId, offer.id);
-        applyCampaign(updated);
-        log(`Offer "${offer.name}" added to stream #${streamId}`, "success");
-      } catch (err) {
-        log(`Add offer failed — ${errorMessage(err)}`, "error");
-      }
+      await runPending(`add:${streamId}`, async () => {
+        log(`Adding offer "${offer.name}" (#${offer.id}) to stream #${streamId}…`, "info");
+        try {
+          const updated = await endpoints.addOffer(selectedId, streamId, offer.id);
+          applyCampaign(updated);
+          log(`Offer "${offer.name}" added to stream #${streamId}`, "success");
+        } catch (err) {
+          log(`Add offer failed — ${errorMessage(err)}`, "error");
+        }
+      });
     },
-    [selectedId, log, applyCampaign],
+    [selectedId, log, applyCampaign, runPending],
   );
 
   const handleShareChange = useCallback(
@@ -200,21 +243,23 @@ function Workspace() {
       if (selectedId == null) {
         return;
       }
-      log(`Setting "${offer.offer_name}" share to ${share}%…`, "info");
-      try {
-        const updated = await endpoints.updateOffer(
-          selectedId,
-          offer.stream_id,
-          offer.id,
-          { current_share: share },
-        );
-        applyCampaign(updated);
-        log(`Share of "${offer.offer_name}" set to ${share}%`, "success");
-      } catch (err) {
-        log(`Share change failed — ${errorMessage(err)}`, "error");
-      }
+      await runPending(`share:${offer.id}`, async () => {
+        log(`Setting "${offer.offer_name}" share to ${share}%…`, "info");
+        try {
+          const updated = await endpoints.updateOffer(
+            selectedId,
+            offer.stream_id,
+            offer.id,
+            { current_share: share },
+          );
+          applyCampaign(updated);
+          log(`Share of "${offer.offer_name}" set to ${share}%`, "success");
+        } catch (err) {
+          log(`Share change failed — ${errorMessage(err)}`, "error");
+        }
+      });
     },
-    [selectedId, log, applyCampaign],
+    [selectedId, log, applyCampaign, runPending],
   );
 
   const handleTogglePin = useCallback(
@@ -223,27 +268,29 @@ function Workspace() {
         return;
       }
       const nextPinned = !offer.is_pinned;
-      log(
-        `${nextPinned ? "Pinning" : "Unpinning"} "${offer.offer_name}"…`,
-        "info",
-      );
-      try {
-        const updated = await endpoints.updateOffer(
-          selectedId,
-          offer.stream_id,
-          offer.id,
-          { is_pinned: nextPinned },
-        );
-        applyCampaign(updated);
+      await runPending(`pin:${offer.id}`, async () => {
         log(
-          `"${offer.offer_name}" ${nextPinned ? "pinned" : "unpinned"}`,
-          "success",
+          `${nextPinned ? "Pinning" : "Unpinning"} "${offer.offer_name}"…`,
+          "info",
         );
-      } catch (err) {
-        log(`Pin toggle failed — ${errorMessage(err)}`, "error");
-      }
+        try {
+          const updated = await endpoints.updateOffer(
+            selectedId,
+            offer.stream_id,
+            offer.id,
+            { is_pinned: nextPinned },
+          );
+          applyCampaign(updated);
+          log(
+            `"${offer.offer_name}" ${nextPinned ? "pinned" : "unpinned"}`,
+            "success",
+          );
+        } catch (err) {
+          log(`Pin toggle failed — ${errorMessage(err)}`, "error");
+        }
+      });
     },
-    [selectedId, log, applyCampaign],
+    [selectedId, log, applyCampaign, runPending],
   );
 
   const handleRemove = useCallback(
@@ -251,20 +298,22 @@ function Workspace() {
       if (selectedId == null) {
         return;
       }
-      log(`Removing "${offer.offer_name}" from stream #${offer.stream_id}…`, "info");
-      try {
-        const updated = await endpoints.removeOffer(
-          selectedId,
-          offer.stream_id,
-          offer.id,
-        );
-        applyCampaign(updated);
-        log(`"${offer.offer_name}" removed`, "success");
-      } catch (err) {
-        log(`Remove failed — ${errorMessage(err)}`, "error");
-      }
+      await runPending(`remove:${offer.id}`, async () => {
+        log(`Removing "${offer.offer_name}" from stream #${offer.stream_id}…`, "info");
+        try {
+          const updated = await endpoints.removeOffer(
+            selectedId,
+            offer.stream_id,
+            offer.id,
+          );
+          applyCampaign(updated);
+          log(`"${offer.offer_name}" removed`, "success");
+        } catch (err) {
+          log(`Remove failed — ${errorMessage(err)}`, "error");
+        }
+      });
     },
-    [selectedId, log, applyCampaign],
+    [selectedId, log, applyCampaign, runPending],
   );
 
   const handleBringBack = useCallback(
@@ -272,48 +321,54 @@ function Workspace() {
       if (selectedId == null) {
         return;
       }
-      log(`Bringing back "${offer.offer_name}"…`, "info");
-      try {
-        const updated = await endpoints.bringBackOffer(
-          selectedId,
-          offer.stream_id,
-          offer.id,
-        );
-        applyCampaign(updated);
-        log(`"${offer.offer_name}" brought back`, "success");
-      } catch (err) {
-        log(`Bring back failed — ${errorMessage(err)}`, "error");
-      }
+      await runPending(`bringback:${offer.id}`, async () => {
+        log(`Bringing back "${offer.offer_name}"…`, "info");
+        try {
+          const updated = await endpoints.bringBackOffer(
+            selectedId,
+            offer.stream_id,
+            offer.id,
+          );
+          applyCampaign(updated);
+          log(`"${offer.offer_name}" brought back`, "success");
+        } catch (err) {
+          log(`Bring back failed — ${errorMessage(err)}`, "error");
+        }
+      });
     },
-    [selectedId, log, applyCampaign],
+    [selectedId, log, applyCampaign, runPending],
   );
 
   const handlePush = useCallback(
     async (streamId: number) => {
-      log(`Pushing stream #${streamId} to KT…`, "info");
-      try {
-        const updated = await endpoints.pushStream(streamId);
-        applyCampaign(updated);
-        log(`Stream #${streamId} pushed to KT`, "success");
-      } catch (err) {
-        log(`Push failed — ${errorMessage(err)}`, "error");
-      }
+      await runPending(`push:${streamId}`, async () => {
+        log(`Pushing stream #${streamId} to KT…`, "info");
+        try {
+          const updated = await endpoints.pushStream(streamId);
+          applyCampaign(updated);
+          log(`Stream #${streamId} pushed to KT`, "success");
+        } catch (err) {
+          log(`Push failed — ${errorMessage(err)}`, "error");
+        }
+      });
     },
-    [log, applyCampaign],
+    [log, applyCampaign, runPending],
   );
 
   const handleCancel = useCallback(
     async (streamId: number) => {
-      log(`Cancelling changes on stream #${streamId}…`, "info");
-      try {
-        const updated = await endpoints.cancelStream(streamId);
-        applyCampaign(updated);
-        log(`Changes on stream #${streamId} reverted to synced state`, "success");
-      } catch (err) {
-        log(`Cancel failed — ${errorMessage(err)}`, "error");
-      }
+      await runPending(`cancel:${streamId}`, async () => {
+        log(`Cancelling changes on stream #${streamId}…`, "info");
+        try {
+          const updated = await endpoints.cancelStream(streamId);
+          applyCampaign(updated);
+          log(`Changes on stream #${streamId} reverted to synced state`, "success");
+        } catch (err) {
+          log(`Cancel failed — ${errorMessage(err)}`, "error");
+        }
+      });
     },
-    [log, applyCampaign],
+    [log, applyCampaign, runPending],
   );
 
   return (
@@ -347,6 +402,7 @@ function Workspace() {
             campaign={selectedCampaign}
             offers={offers}
             offersLoading={offersLoading}
+            isPending={isPending}
             onAddOffer={handleAddOffer}
             onShareChange={handleShareChange}
             onTogglePin={handleTogglePin}

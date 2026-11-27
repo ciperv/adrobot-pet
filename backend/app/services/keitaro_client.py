@@ -2,8 +2,9 @@
 
 The base URL (including the ``/admin_api/v1`` suffix) and the API key are read
 from settings by the caller. The API key is only ever placed in the ``Api-Key``
-request header; it is never logged, stored on the instance in plain text beyond
-the header, or included in error messages.
+request header; it is never logged or included in error messages. A private copy
+is retained on the instance solely so :func:`redact` can scrub the key out of
+any error text (e.g. an upstream that echoes the header back).
 """
 
 from __future__ import annotations
@@ -11,6 +12,23 @@ from __future__ import annotations
 from typing import Any
 
 import httpx
+
+# Placeholder substituted for the API key anywhere it might surface in text.
+REDACTED = "***REDACTED***"
+
+
+def redact(text: str, secret: str | None) -> str:
+    """Return ``text`` with any occurrence of ``secret`` replaced.
+
+    This is the last line of defence that guarantees the Keitaro API key can
+    never leak through an error message, even if an upstream (or a misbehaving
+    proxy) echoes the ``Api-Key`` request header back in its response body.
+    Pure and side-effect free so it can be unit-tested in isolation.
+    """
+
+    if not secret:
+        return text
+    return text.replace(secret, REDACTED)
 
 
 class KeitaroAPIError(Exception):
@@ -35,6 +53,9 @@ class KeitaroClient:
         timeout: float = 30.0,
     ) -> None:
         self._base_url = base_url.rstrip("/")
+        # Kept solely so error text can be scrubbed of the key (see ``redact``);
+        # it is otherwise only ever placed in the ``Api-Key`` request header.
+        self._api_key = api_key
         self._client = httpx.AsyncClient(
             base_url=self._base_url,
             headers={
@@ -65,12 +86,19 @@ class KeitaroClient:
                 method, path, params=params, json=json
             )
         except httpx.HTTPError as exc:  # network / timeout / protocol error
-            raise KeitaroAPIError(0, f"network error: {exc}", path) from exc
+            # Never interpolate request headers (they carry the API key); scrub
+            # the key from the exception text as a belt-and-braces measure.
+            raise KeitaroAPIError(
+                0, redact(f"network error: {exc}", self._api_key), path
+            ) from exc
 
         if response.status_code >= 400:
             # NOTE: never interpolate request headers (they carry the API key).
+            # The upstream body is scrubbed of the key before it is surfaced.
             raise KeitaroAPIError(
-                response.status_code, response.text[:500], path
+                response.status_code,
+                redact(response.text[:500], self._api_key),
+                path,
             )
 
         if not response.content:

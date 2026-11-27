@@ -3,6 +3,7 @@ import type { StreamOffer } from "../api";
 
 interface OffersTableProps {
   offers: StreamOffer[];
+  isPending: (key: string) => boolean;
   onShareChange: (offer: StreamOffer, share: number) => void;
   onTogglePin: (offer: StreamOffer) => void;
   onRemove: (offer: StreamOffer) => void;
@@ -10,6 +11,7 @@ interface OffersTableProps {
 
 export function OffersTable({
   offers,
+  isPending,
   onShareChange,
   onTogglePin,
   onRemove,
@@ -51,28 +53,38 @@ export function OffersTable({
                   </div>
                 </td>
                 <td className="px-3 py-2">
-                  <ShareInput offer={offer} onCommit={onShareChange} />
+                  <ShareInput
+                    offer={offer}
+                    busy={isPending(`share:${offer.id}`)}
+                    onCommit={onShareChange}
+                  />
                 </td>
                 <td className="px-3 py-2">
                   <button
                     type="button"
                     onClick={() => onTogglePin(offer)}
+                    disabled={isPending(`pin:${offer.id}`)}
                     className={
                       offer.is_pinned
-                        ? "rounded-md border border-emerald/40 bg-emerald/[0.12] px-2 py-1 text-xs font-medium text-emerald-light"
-                        : "rounded-md border border-input-border bg-input px-2 py-1 text-xs font-medium text-gray-400 hover:text-gray-200"
+                        ? "rounded-md border border-emerald/40 bg-emerald/[0.12] px-2 py-1 text-xs font-medium text-emerald-light disabled:cursor-not-allowed disabled:opacity-40"
+                        : "rounded-md border border-input-border bg-input px-2 py-1 text-xs font-medium text-gray-400 hover:text-gray-200 disabled:cursor-not-allowed disabled:opacity-40"
                     }
                   >
-                    {offer.is_pinned ? "Pinned" : "Pin"}
+                    {isPending(`pin:${offer.id}`)
+                      ? "…"
+                      : offer.is_pinned
+                        ? "Pinned"
+                        : "Pin"}
                   </button>
                 </td>
                 <td className="px-3 py-2">
                   <button
                     type="button"
                     onClick={() => onRemove(offer)}
-                    className="rounded-md border border-red-500/30 px-2 py-1 text-xs font-medium text-red-400 hover:bg-red-500/10"
+                    disabled={isPending(`remove:${offer.id}`)}
+                    className="rounded-md border border-red-500/30 px-2 py-1 text-xs font-medium text-red-400 hover:bg-red-500/10 disabled:cursor-not-allowed disabled:opacity-40"
                   >
-                    Remove
+                    {isPending(`remove:${offer.id}`) ? "…" : "Remove"}
                   </button>
                 </td>
               </tr>
@@ -86,12 +98,15 @@ export function OffersTable({
 
 interface ShareInputProps {
   offer: StreamOffer;
+  busy: boolean;
   onCommit: (offer: StreamOffer, share: number) => void;
 }
 
 // Local draft state so typing does not fire a PATCH per keystroke. The value is
-// committed on blur or Enter, and re-synced whenever the server truth changes.
-function ShareInput({ offer, onCommit }: ShareInputProps) {
+// committed on blur or Enter, and re-synced whenever the server truth changes
+// (the backend recalculates shares and may auto-pin on a manual share, so the
+// server value always wins once the request resolves).
+function ShareInput({ offer, busy, onCommit }: ShareInputProps) {
   const [draft, setDraft] = useState(String(offer.current_share));
 
   useEffect(() => {
@@ -99,6 +114,9 @@ function ShareInput({ offer, onCommit }: ShareInputProps) {
   }, [offer.current_share]);
 
   function commit() {
+    if (busy) {
+      return;
+    }
     const parsed = Number(draft);
     if (!Number.isFinite(parsed)) {
       setDraft(String(offer.current_share));
@@ -117,6 +135,7 @@ function ShareInput({ offer, onCommit }: ShareInputProps) {
       min={0}
       max={100}
       value={draft}
+      disabled={busy}
       onChange={(e) => setDraft(e.target.value)}
       onBlur={commit}
       onKeyDown={(e) => {
@@ -124,7 +143,7 @@ function ShareInput({ offer, onCommit }: ShareInputProps) {
           e.currentTarget.blur();
         }
       }}
-      className="w-20 rounded-md border border-input-border bg-input px-2 py-1 text-right font-mono text-sm text-gray-100 focus:border-emerald/60 focus:outline-none"
+      className="w-20 rounded-md border border-input-border bg-input px-2 py-1 text-right font-mono text-sm text-gray-100 focus:border-emerald/60 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
     />
   );
 }

@@ -5,6 +5,7 @@ interface StreamEditorProps {
   campaign: Campaign | null;
   offers: OfferRef[];
   offersLoading: boolean;
+  isPending: (key: string) => boolean;
   onAddOffer: (streamId: number, offer: OfferRef) => void;
   onShareChange: (offer: StreamOffer, share: number) => void;
   onTogglePin: (offer: StreamOffer) => void;
@@ -18,6 +19,7 @@ export function StreamEditor({
   campaign,
   offers,
   offersLoading,
+  isPending,
   onAddOffer,
   onShareChange,
   onTogglePin,
@@ -67,6 +69,7 @@ export function StreamEditor({
               stream={stream}
               offers={offers}
               offersLoading={offersLoading}
+              isPending={isPending}
               onAddOffer={(offer) => onAddOffer(stream.id, offer)}
               onShareChange={onShareChange}
               onTogglePin={onTogglePin}

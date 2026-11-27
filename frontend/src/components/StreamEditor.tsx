@@ -1,8 +1,11 @@
-import type { Campaign, StreamOffer } from "../api";
+import type { Campaign, OfferRef, StreamOffer } from "../api";
 import { StreamCard } from "./StreamCard";
 
 interface StreamEditorProps {
   campaign: Campaign | null;
+  offers: OfferRef[];
+  offersLoading: boolean;
+  onAddOffer: (streamId: number, offer: OfferRef) => void;
   onShareChange: (offer: StreamOffer, share: number) => void;
   onTogglePin: (offer: StreamOffer) => void;
   onRemove: (offer: StreamOffer) => void;
@@ -13,6 +16,9 @@ interface StreamEditorProps {
 
 export function StreamEditor({
   campaign,
+  offers,
+  offersLoading,
+  onAddOffer,
   onShareChange,
   onTogglePin,
   onRemove,
@@ -59,6 +65,9 @@ export function StreamEditor({
             <StreamCard
               key={stream.id}
               stream={stream}
+              offers={offers}
+              offersLoading={offersLoading}
+              onAddOffer={(offer) => onAddOffer(stream.id, offer)}
               onShareChange={onShareChange}
               onTogglePin={onTogglePin}
               onRemove={onRemove}

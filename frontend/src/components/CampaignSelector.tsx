@@ -63,11 +63,7 @@ export function CampaignSelector({
         <Button
           variant="secondary"
           onClick={onFetch}
-          // The fetch-streams backend route is not implemented yet; keep the
-          // handler wired for Cycle 2 but disable the button to avoid a
-          // guaranteed error log.
-          disabled
-          title="Available in Cycle 2"
+          disabled={fetching || selectedId == null}
           className="w-full"
         >
           {fetching ? "Fetching…" : "Fetch Streams from KT"}

@@ -1,10 +1,15 @@
-import type { Stream, StreamOffer } from "../api";
+import { useState } from "react";
+import type { OfferRef, Stream, StreamOffer } from "../api";
 import { Button } from "./Button";
+import { OfferAutocomplete } from "./OfferAutocomplete";
 import { OffersTable } from "./OffersTable";
 import { RemovedOffers } from "./RemovedOffers";
 
 interface StreamCardProps {
   stream: Stream;
+  offers: OfferRef[];
+  offersLoading: boolean;
+  onAddOffer: (offer: OfferRef) => void;
   onShareChange: (offer: StreamOffer, share: number) => void;
   onTogglePin: (offer: StreamOffer) => void;
   onRemove: (offer: StreamOffer) => void;
@@ -15,6 +20,9 @@ interface StreamCardProps {
 
 export function StreamCard({
   stream,
+  offers,
+  offersLoading,
+  onAddOffer,
   onShareChange,
   onTogglePin,
   onRemove,
@@ -22,8 +30,17 @@ export function StreamCard({
   onPush,
   onCancel,
 }: StreamCardProps) {
-  const offers = stream.offers ?? [];
+  const streamOffers = stream.offers ?? [];
   const dirty = stream.is_dirty;
+  const [pickedOffer, setPickedOffer] = useState<OfferRef | null>(null);
+
+  function addPicked() {
+    if (!pickedOffer) {
+      return;
+    }
+    onAddOffer(pickedOffer);
+    setPickedOffer(null);
+  }
 
   return (
     <div
@@ -72,17 +89,34 @@ export function StreamCard({
 
       <div className="mt-3">
         <OffersTable
-          offers={offers}
-          disabled={!dirty}
+          offers={streamOffers}
           onShareChange={onShareChange}
           onTogglePin={onTogglePin}
           onRemove={onRemove}
         />
-        <RemovedOffers
-          offers={offers}
-          disabled={!dirty}
-          onBringBack={onBringBack}
-        />
+
+        <div className="mt-3 flex items-end gap-2">
+          <div className="min-w-0 flex-1">
+            <label className="mb-1 block text-xs font-medium text-gray-400">
+              Add Offer
+            </label>
+            <OfferAutocomplete
+              offers={offers}
+              loading={offersLoading}
+              selectedId={pickedOffer?.id ?? null}
+              onSelect={setPickedOffer}
+            />
+          </div>
+          <Button
+            variant="secondary"
+            onClick={addPicked}
+            disabled={!pickedOffer}
+          >
+            Add
+          </Button>
+        </div>
+
+        <RemovedOffers offers={streamOffers} onBringBack={onBringBack} />
       </div>
     </div>
   );

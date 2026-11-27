@@ -68,6 +68,11 @@ export interface CreateCampaignPayload {
   traffic_source_id?: number;
 }
 
+export interface OfferUpdatePayload {
+  current_share?: number;
+  is_pinned?: boolean;
+}
+
 export interface HealthResponse {
   status: string;
 }

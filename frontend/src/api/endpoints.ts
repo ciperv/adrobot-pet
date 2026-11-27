@@ -6,6 +6,7 @@ import type {
   GroupRef,
   HealthResponse,
   OfferRef,
+  OfferUpdatePayload,
   TrafficSourceRef,
 } from "./types";
 
@@ -22,9 +23,41 @@ export const endpoints = {
   createCampaign: (payload: CreateCampaignPayload) =>
     api.post<Campaign>("/api/v1/campaigns", payload),
 
-  fetchStreams: (keitaroCampaignId: number) =>
+  fetchStreams: (campaignId: number) =>
     api.post<Campaign>(
-      `/api/v1/campaigns/${keitaroCampaignId}/fetch-streams`,
+      `/api/v1/campaigns/${campaignId}/fetch-streams`,
       {},
     ),
+
+  // Editor mutations. All return the updated campaign (with nested
+  // streams + offers) so the UI can reflect server truth.
+  addOffer: (campaignId: number, streamId: number, offerId: number) =>
+    api.post<Campaign>(
+      `/api/v1/campaigns/${campaignId}/streams/${streamId}/offers`,
+      { offer_id: offerId },
+    ),
+  removeOffer: (campaignId: number, streamId: number, offerId: number) =>
+    api.post<Campaign>(
+      `/api/v1/campaigns/${campaignId}/streams/${streamId}/offers/${offerId}/remove`,
+      {},
+    ),
+  bringBackOffer: (campaignId: number, streamId: number, offerId: number) =>
+    api.post<Campaign>(
+      `/api/v1/campaigns/${campaignId}/streams/${streamId}/offers/${offerId}/bring-back`,
+      {},
+    ),
+  updateOffer: (
+    campaignId: number,
+    streamId: number,
+    offerId: number,
+    body: OfferUpdatePayload,
+  ) =>
+    api.patch<Campaign>(
+      `/api/v1/campaigns/${campaignId}/streams/${streamId}/offers/${offerId}`,
+      body,
+    ),
+  pushStream: (streamId: number) =>
+    api.post<Campaign>(`/api/v1/streams/${streamId}/push`, {}),
+  cancelStream: (streamId: number) =>
+    api.post<Campaign>(`/api/v1/streams/${streamId}/cancel`, {}),
 };

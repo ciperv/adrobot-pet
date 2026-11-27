@@ -24,6 +24,28 @@ class CampaignCreate(BaseModel):
     traffic_source_id: int | None = Field(default=None)
 
 
+class OfferAdd(BaseModel):
+    """Input payload for adding an offer to a stream (Module 2)."""
+
+    offer_id: int = Field(description="Keitaro offer ID to add to the stream.")
+    offer_name: str | None = Field(
+        default=None,
+        description="Optional display name; defaults to the offer ID.",
+    )
+
+
+class OfferPatch(BaseModel):
+    """Input payload for ``PATCH .../offers/{offer_id}`` (Module 2).
+
+    Both fields are optional but at least one must be supplied. ``current_share``
+    is validated/clamped against ``100 - sum(other pinned)``; ``is_pinned`` is
+    applied verbatim.
+    """
+
+    current_share: int | None = Field(default=None, ge=0, le=100)
+    is_pinned: bool | None = Field(default=None)
+
+
 class StreamOfferOut(BaseModel):
     """Serialised offer row inside a stream."""
 

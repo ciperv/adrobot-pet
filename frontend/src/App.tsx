@@ -140,6 +140,20 @@ function Workspace() {
     [log, loadCampaigns],
   );
 
+  // Replace (or insert) a campaign in local state from a server response so the
+  // UI always reflects backend truth (shares already recalculated server-side).
+  const applyCampaign = useCallback((updated: Campaign) => {
+    setCampaigns((prev) => {
+      const idx = prev.findIndex((c) => c.id === updated.id);
+      if (idx === -1) {
+        return [...prev, updated];
+      }
+      const next = prev.slice();
+      next[idx] = updated;
+      return next;
+    });
+  }, []);
+
   const handleFetchStreams = useCallback(async () => {
     if (selectedId == null) {
       return;
@@ -151,65 +165,155 @@ function Workspace() {
     setFetching(true);
     log(`Fetching streams from KT for "${campaign.name}"…`, "info");
     try {
-      await endpoints.fetchStreams(campaign.keitaro_id);
-      log(`Streams fetched for "${campaign.name}"`, "success");
-      await loadCampaigns(selectedId);
+      const updated = await endpoints.fetchStreams(campaign.id);
+      applyCampaign(updated);
+      log(
+        `Streams fetched for "${campaign.name}" — ${(updated.streams ?? []).length} stream(s)`,
+        "success",
+      );
     } catch (err) {
-      // Fetch endpoint may not be available yet; surface but keep UI usable.
       log(`Fetch streams failed — ${errorMessage(err)}`, "error");
     } finally {
       setFetching(false);
     }
-  }, [selectedId, campaigns, log, loadCampaigns]);
+  }, [selectedId, campaigns, log, applyCampaign]);
 
-  // Cycle 1: editor actions are visual-only and logged. Full weight math and
-  // two-way sync are wired in Cycle 2.
-  const handleShareChange = useCallback(
-    (offer: StreamOffer, share: number) => {
-      log(
-        `Set share of "${offer.offer_name}" to ${share}% (editor wiring: Cycle 2)`,
-        "muted",
-      );
+  const handleAddOffer = useCallback(
+    async (streamId: number, offer: OfferRef) => {
+      if (selectedId == null) {
+        return;
+      }
+      log(`Adding offer "${offer.name}" (#${offer.id}) to stream #${streamId}…`, "info");
+      try {
+        const updated = await endpoints.addOffer(selectedId, streamId, offer.id);
+        applyCampaign(updated);
+        log(`Offer "${offer.name}" added to stream #${streamId}`, "success");
+      } catch (err) {
+        log(`Add offer failed — ${errorMessage(err)}`, "error");
+      }
     },
-    [log],
+    [selectedId, log, applyCampaign],
+  );
+
+  const handleShareChange = useCallback(
+    async (offer: StreamOffer, share: number) => {
+      if (selectedId == null) {
+        return;
+      }
+      log(`Setting "${offer.offer_name}" share to ${share}%…`, "info");
+      try {
+        const updated = await endpoints.updateOffer(
+          selectedId,
+          offer.stream_id,
+          offer.id,
+          { current_share: share },
+        );
+        applyCampaign(updated);
+        log(`Share of "${offer.offer_name}" set to ${share}%`, "success");
+      } catch (err) {
+        log(`Share change failed — ${errorMessage(err)}`, "error");
+      }
+    },
+    [selectedId, log, applyCampaign],
   );
 
   const handleTogglePin = useCallback(
-    (offer: StreamOffer) => {
+    async (offer: StreamOffer) => {
+      if (selectedId == null) {
+        return;
+      }
+      const nextPinned = !offer.is_pinned;
       log(
-        `${offer.is_pinned ? "Unpin" : "Pin"} "${offer.offer_name}" (editor wiring: Cycle 2)`,
-        "muted",
+        `${nextPinned ? "Pinning" : "Unpinning"} "${offer.offer_name}"…`,
+        "info",
       );
+      try {
+        const updated = await endpoints.updateOffer(
+          selectedId,
+          offer.stream_id,
+          offer.id,
+          { is_pinned: nextPinned },
+        );
+        applyCampaign(updated);
+        log(
+          `"${offer.offer_name}" ${nextPinned ? "pinned" : "unpinned"}`,
+          "success",
+        );
+      } catch (err) {
+        log(`Pin toggle failed — ${errorMessage(err)}`, "error");
+      }
     },
-    [log],
+    [selectedId, log, applyCampaign],
   );
 
   const handleRemove = useCallback(
-    (offer: StreamOffer) => {
-      log(`Remove "${offer.offer_name}" (editor wiring: Cycle 2)`, "muted");
+    async (offer: StreamOffer) => {
+      if (selectedId == null) {
+        return;
+      }
+      log(`Removing "${offer.offer_name}" from stream #${offer.stream_id}…`, "info");
+      try {
+        const updated = await endpoints.removeOffer(
+          selectedId,
+          offer.stream_id,
+          offer.id,
+        );
+        applyCampaign(updated);
+        log(`"${offer.offer_name}" removed`, "success");
+      } catch (err) {
+        log(`Remove failed — ${errorMessage(err)}`, "error");
+      }
     },
-    [log],
+    [selectedId, log, applyCampaign],
   );
 
   const handleBringBack = useCallback(
-    (offer: StreamOffer) => {
-      log(`Bring back "${offer.offer_name}" (editor wiring: Cycle 2)`, "muted");
+    async (offer: StreamOffer) => {
+      if (selectedId == null) {
+        return;
+      }
+      log(`Bringing back "${offer.offer_name}"…`, "info");
+      try {
+        const updated = await endpoints.bringBackOffer(
+          selectedId,
+          offer.stream_id,
+          offer.id,
+        );
+        applyCampaign(updated);
+        log(`"${offer.offer_name}" brought back`, "success");
+      } catch (err) {
+        log(`Bring back failed — ${errorMessage(err)}`, "error");
+      }
     },
-    [log],
+    [selectedId, log, applyCampaign],
   );
 
   const handlePush = useCallback(
-    (streamId: number) => {
-      log(`Push stream #${streamId} to KT (editor wiring: Cycle 2)`, "muted");
+    async (streamId: number) => {
+      log(`Pushing stream #${streamId} to KT…`, "info");
+      try {
+        const updated = await endpoints.pushStream(streamId);
+        applyCampaign(updated);
+        log(`Stream #${streamId} pushed to KT`, "success");
+      } catch (err) {
+        log(`Push failed — ${errorMessage(err)}`, "error");
+      }
     },
-    [log],
+    [log, applyCampaign],
   );
 
   const handleCancel = useCallback(
-    (streamId: number) => {
-      log(`Cancel changes on stream #${streamId} (editor wiring: Cycle 2)`, "muted");
+    async (streamId: number) => {
+      log(`Cancelling changes on stream #${streamId}…`, "info");
+      try {
+        const updated = await endpoints.cancelStream(streamId);
+        applyCampaign(updated);
+        log(`Changes on stream #${streamId} reverted to synced state`, "success");
+      } catch (err) {
+        log(`Cancel failed — ${errorMessage(err)}`, "error");
+      }
     },
-    [log],
+    [log, applyCampaign],
   );
 
   return (
@@ -241,6 +345,9 @@ function Workspace() {
         <div className="flex min-h-0 flex-col">
           <StreamEditor
             campaign={selectedCampaign}
+            offers={offers}
+            offersLoading={offersLoading}
+            onAddOffer={handleAddOffer}
             onShareChange={handleShareChange}
             onTogglePin={handleTogglePin}
             onRemove={handleRemove}

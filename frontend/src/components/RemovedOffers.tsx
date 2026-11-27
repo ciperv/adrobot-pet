@@ -2,15 +2,10 @@ import type { StreamOffer } from "../api";
 
 interface RemovedOffersProps {
   offers: StreamOffer[];
-  disabled: boolean;
   onBringBack: (offer: StreamOffer) => void;
 }
 
-export function RemovedOffers({
-  offers,
-  disabled,
-  onBringBack,
-}: RemovedOffersProps) {
+export function RemovedOffers({ offers, onBringBack }: RemovedOffersProps) {
   const removed = offers.filter((o) => o.status === "removed");
 
   return (
@@ -39,9 +34,8 @@ export function RemovedOffers({
               </div>
               <button
                 type="button"
-                disabled={disabled}
                 onClick={() => onBringBack(offer)}
-                className="rounded-md border border-emerald/30 bg-emerald/[0.12] px-2 py-1 text-xs font-medium text-emerald-light hover:bg-emerald/20 disabled:opacity-50"
+                className="rounded-md border border-emerald/30 bg-emerald/[0.12] px-2 py-1 text-xs font-medium text-emerald-light hover:bg-emerald/20"
               >
                 Bring Back
               </button>

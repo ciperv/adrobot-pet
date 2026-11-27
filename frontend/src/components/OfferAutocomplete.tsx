@@ -18,9 +18,22 @@ export function OfferAutocomplete({
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
 
+  // Defensive normalization: the API is expected to return a plain array, but a
+  // proxy error / empty / unexpected payload (e.g. an object) must never crash
+  // the component with `offers.find is not a function`.
+  const safeOffers = useMemo<OfferRef[]>(
+    () =>
+      Array.isArray(offers)
+        ? offers
+        : Array.isArray((offers as { items?: unknown })?.items)
+          ? ((offers as { items: OfferRef[] }).items)
+          : [],
+    [offers],
+  );
+
   const selected = useMemo(
-    () => offers.find((o) => o.id === selectedId) ?? null,
-    [offers, selectedId],
+    () => safeOffers.find((o) => o.id === selectedId) ?? null,
+    [safeOffers, selectedId],
   );
 
   useEffect(() => {
@@ -45,12 +58,12 @@ export function OfferAutocomplete({
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q || selected?.name === query) {
-      return offers.slice(0, 20);
+      return safeOffers.slice(0, 20);
     }
-    return offers
+    return safeOffers
       .filter((o) => o.name.toLowerCase().includes(q))
       .slice(0, 20);
-  }, [offers, query, selected]);
+  }, [safeOffers, query, selected]);
 
   return (
     <div ref={containerRef} className="relative">

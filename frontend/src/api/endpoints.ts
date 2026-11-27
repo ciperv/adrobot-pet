@@ -1,4 +1,4 @@
-import { api } from "./client";
+import { api, asArray } from "./client";
 import type {
   Campaign,
   CreateCampaignPayload,
@@ -13,13 +13,19 @@ import type {
 export const endpoints = {
   health: () => api.get<HealthResponse>("/api/v1/health"),
 
-  offers: () => api.get<OfferRef[]>("/api/v1/keitaro/offers"),
-  domains: () => api.get<DomainRef[]>("/api/v1/keitaro/domains"),
-  groups: () => api.get<GroupRef[]>("/api/v1/keitaro/groups"),
-  trafficSources: () =>
-    api.get<TrafficSourceRef[]>("/api/v1/keitaro/traffic_sources"),
+  offers: async () =>
+    asArray<OfferRef>(await api.get<unknown>("/api/v1/keitaro/offers")),
+  domains: async () =>
+    asArray<DomainRef>(await api.get<unknown>("/api/v1/keitaro/domains")),
+  groups: async () =>
+    asArray<GroupRef>(await api.get<unknown>("/api/v1/keitaro/groups")),
+  trafficSources: async () =>
+    asArray<TrafficSourceRef>(
+      await api.get<unknown>("/api/v1/keitaro/traffic_sources"),
+    ),
 
-  campaigns: () => api.get<Campaign[]>("/api/v1/campaigns"),
+  campaigns: async () =>
+    asArray<Campaign>(await api.get<unknown>("/api/v1/campaigns")),
   createCampaign: (payload: CreateCampaignPayload) =>
     api.post<Campaign>("/api/v1/campaigns", payload),
 

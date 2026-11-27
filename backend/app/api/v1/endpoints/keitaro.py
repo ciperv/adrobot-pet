@@ -16,11 +16,15 @@ async def get_reference(
     resource: str,
     request: Request,
     force_refresh: bool = False,
-) -> dict[str, Any]:
+) -> list[Any]:
     """Proxy a Keitaro reference dictionary, cached for 60 seconds.
 
     ``resource`` must be one of ``offers``, ``domains``, ``groups`` or
     ``traffic_sources``. Pass ``?force_refresh=true`` to bypass the cache.
+
+    The response is the plain list of reference rows (``[...]``) so it matches
+    the frontend TypeScript types (``OfferRef[]`` / ``DomainRef[]`` / ...). The
+    ``resource``/``count`` metadata is intentionally not wrapped around the list.
     """
 
     client = request.app.state.keitaro_client
@@ -53,8 +57,6 @@ async def get_reference(
             detail=f"Upstream Keitaro error: {exc.message}",
         ) from exc
 
-    return {
-        "resource": resource,
-        "count": len(data) if isinstance(data, list) else None,
-        "data": data,
-    }
+    # Return the plain list so the response shape matches the frontend types.
+    # (Upstream is always a list; guard defensively if it ever is not.)
+    return data if isinstance(data, list) else []

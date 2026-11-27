@@ -55,13 +55,23 @@ async function request<T>(
   path: string,
   init: RequestInit = {},
 ): Promise<T> {
-  const res = await fetch(`${BASE_URL}${path}`, {
-    headers: {
-      "Content-Type": "application/json",
-      ...(init.headers ?? {}),
-    },
-    ...init,
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${BASE_URL}${path}`, {
+      headers: {
+        "Content-Type": "application/json",
+        ...(init.headers ?? {}),
+      },
+      ...init,
+    });
+  } catch (err) {
+    // Network / CORS / proxy failure: surface a clear message, never a raw
+    // TypeError object into component state.
+    throw new ApiError(
+      0,
+      `Network error — could not reach the backend at ${BASE_URL || "/api"}`,
+    );
+  }
 
   if (!res.ok) {
     let detail = res.statusText;
@@ -69,7 +79,8 @@ async function request<T>(
       const body = (await res.json()) as unknown;
       detail = extractErrorDetail(body, res.statusText);
     } catch {
-      // Non-JSON error body; keep statusText.
+      // Non-JSON error body (e.g. an HTML error page from a proxy); keep
+      // statusText rather than leaking HTML into the UI.
     }
     throw new ApiError(res.status, detail);
   }
@@ -78,7 +89,43 @@ async function request<T>(
     return undefined as T;
   }
 
-  return (await res.json()) as T;
+  // A 2xx response must be JSON. If a proxy returns HTML or an empty body,
+  // throw a clear error instead of bubbling a SyntaxError / non-array value
+  // into the arrays the UI consumes.
+  const contentType = res.headers.get("content-type") ?? "";
+  const raw = await res.text();
+  if (raw.trim() === "") {
+    return undefined as T;
+  }
+  if (!contentType.includes("application/json")) {
+    throw new ApiError(
+      res.status,
+      `Expected JSON from ${path} but received ${contentType || "an unknown content type"}`,
+    );
+  }
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    throw new ApiError(
+      res.status,
+      `Invalid JSON in response from ${path}`,
+    );
+  }
+}
+
+// Coerce an API list response into a real array. Guards against an unexpected
+// object/empty payload so callers can always use array methods safely.
+export function asArray<T>(value: unknown): T[] {
+  if (Array.isArray(value)) {
+    return value as T[];
+  }
+  if (value && typeof value === "object") {
+    const items = (value as { items?: unknown }).items;
+    if (Array.isArray(items)) {
+      return items as T[];
+    }
+  }
+  return [];
 }
 
 export const api = {

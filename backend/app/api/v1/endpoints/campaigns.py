@@ -101,6 +101,14 @@ async def cancel_campaign_endpoint(
     client = request.app.state.keitaro_client
     try:
         reloaded = await editor_service.cancel_campaign(db, campaign, client)
+    except editor_service.CampaignGone as exc:
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={
+                "detail": f"Campaign #{exc.keitaro_id} no longer exists in Keitaro",
+                "deleted": True,
+            },
+        )
     except KeitaroAPIError as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,

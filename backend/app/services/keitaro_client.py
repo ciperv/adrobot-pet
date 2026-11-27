@@ -42,6 +42,15 @@ class KeitaroAPIError(Exception):
         super().__init__(f"Keitaro API error {status_code}{location}: {message}")
 
 
+class KeitaroNotFound(KeitaroAPIError):
+    """Raised when Keitaro returns 404 for a resource that no longer exists.
+
+    A distinct subclass so callers (fetch/cancel) can detect a campaign/stream
+    that was deleted or archived directly in the Keitaro admin and reconcile the
+    orphaned local draft instead of surfacing a generic 502.
+    """
+
+
 class KeitaroClient:
     """Async client for the subset of the Keitaro Admin API we need."""
 
@@ -95,11 +104,10 @@ class KeitaroClient:
         if response.status_code >= 400:
             # NOTE: never interpolate request headers (they carry the API key).
             # The upstream body is scrubbed of the key before it is surfaced.
-            raise KeitaroAPIError(
-                response.status_code,
-                redact(response.text[:500], self._api_key),
-                path,
-            )
+            message = redact(response.text[:500], self._api_key)
+            if response.status_code == 404:
+                raise KeitaroNotFound(404, message, path)
+            raise KeitaroAPIError(response.status_code, message, path)
 
         if not response.content:
             return None

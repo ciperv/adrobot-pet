@@ -40,11 +40,28 @@ from app.services.campaign_service import (
     _resolve_group_id,
     _resolve_traffic_source_id,
 )
-from app.services.keitaro_client import KeitaroAPIError, KeitaroClient
+from app.services.keitaro_client import (
+    KeitaroAPIError,
+    KeitaroClient,
+    KeitaroNotFound,
+)
 
 
 class EditorError(Exception):
     """Raised for editor operations that conflict with the current state."""
+
+
+class CampaignGone(Exception):
+    """Raised when a pushed campaign/stream no longer exists in Keitaro (404).
+
+    The API layer maps this to a clear ``{deleted: true}`` response so the UI can
+    drop the orphaned local draft instead of showing a generic 502. The local
+    rows have already been removed by the service before this is raised.
+    """
+
+    def __init__(self, keitaro_id: int) -> None:
+        self.keitaro_id = keitaro_id
+        super().__init__(f"Campaign #{keitaro_id} no longer exists in Keitaro")
 
 
 async def _commit(db: AsyncSession) -> None:
@@ -311,6 +328,22 @@ async def cancel_stream(
 
     try:
         kt_stream = await client.get_stream(stream.keitaro_id)
+    except KeitaroNotFound:
+        # The stream (or its whole campaign) was deleted in the Keitaro admin.
+        # Drop the orphaned local campaign (the parent is gone upstream too) and
+        # signal the API layer to return a clear "deleted" response.
+        await _rollback(db)
+        try:
+            parent = await db.get(Campaign, campaign_id)
+            if parent is not None:
+                await db.delete(parent)
+            else:
+                await db.delete(stream)
+            await _commit(db)
+        except Exception:
+            await _rollback(db)
+            raise
+        raise CampaignGone(int(stream.keitaro_id))
     except KeitaroAPIError:
         await _rollback(db)
         raise
@@ -349,6 +382,16 @@ async def cancel_campaign(
 
     try:
         kt_streams = await client.get_campaign_streams(campaign.keitaro_id)
+    except KeitaroNotFound:
+        # Campaign deleted/archived in Keitaro: drop the orphaned local campaign.
+        await _rollback(db)
+        try:
+            await db.delete(campaign)
+            await _commit(db)
+        except Exception:
+            await _rollback(db)
+            raise
+        raise CampaignGone(int(campaign.keitaro_id))
     except KeitaroAPIError:
         await _rollback(db)
         raise
@@ -566,6 +609,18 @@ async def fetch_streams(
 
     try:
         kt_streams = await client.get_campaign_streams(campaign.keitaro_id)
+    except KeitaroNotFound:
+        # The campaign was deleted/archived directly in the Keitaro admin. The
+        # local draft is now an orphan: remove it and signal the API layer to
+        # return a clear "deleted" response instead of a 502.
+        await _rollback(db)
+        try:
+            await db.delete(campaign)
+            await _commit(db)
+        except Exception:
+            await _rollback(db)
+            raise
+        raise CampaignGone(int(campaign.keitaro_id))
     except KeitaroAPIError:
         await _rollback(db)
         raise

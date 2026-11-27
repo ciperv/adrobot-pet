@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ApiError,
   endpoints,
+  isDeletedResponse,
   type Campaign,
   type CreateCampaignPayload,
   type DomainRef,
@@ -214,6 +215,12 @@ function Workspace() {
     log(`Fetching streams from KT for "${campaign.name}"…`, "info");
     try {
       const updated = await endpoints.fetchStreams(campaign.id);
+      if (isDeletedResponse(updated)) {
+        log(updated.detail, "error");
+        setSelectedId(null);
+        await loadCampaigns();
+        return;
+      }
       applyCampaign(updated);
       log(
         `Streams fetched for "${campaign.name}" — ${(updated.streams ?? []).length} stream(s)`,
@@ -224,7 +231,7 @@ function Workspace() {
     } finally {
       setFetching(false);
     }
-  }, [selectedId, campaigns, log, applyCampaign]);
+  }, [selectedId, campaigns, log, applyCampaign, loadCampaigns]);
 
   const handleAddOffer = useCallback(
     async (streamId: number, offer: OfferRef) => {
@@ -368,6 +375,12 @@ function Workspace() {
         log(`Reverting stream #${streamId} from Keitaro server…`, "info");
         try {
           const updated = await endpoints.cancelStream(streamId);
+          if (isDeletedResponse(updated)) {
+            log(updated.detail, "error");
+            setSelectedId(null);
+            await loadCampaigns();
+            return;
+          }
           applyCampaign(updated);
           const remaining = (updated.streams ?? []).length;
           log(
@@ -379,7 +392,7 @@ function Workspace() {
         }
       });
     },
-    [log, applyCampaign, runPending],
+    [log, applyCampaign, runPending, loadCampaigns],
   );
 
   // Campaign-level discard (right column header). Enabled for a dirty draft
@@ -398,7 +411,7 @@ function Workspace() {
         );
         try {
           const res = await endpoints.cancelCampaign(campaign.id);
-          if (res != null && typeof res === "object" && "deleted" in res) {
+          if (isDeletedResponse(res)) {
             log(
               `Draft campaign "${campaign.name}" discarded (never pushed to Keitaro)`,
               "success",

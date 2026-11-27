@@ -31,7 +31,7 @@ export const endpoints = {
     api.post<Campaign>("/api/v1/campaigns", payload),
 
   fetchStreams: (campaignId: number) =>
-    api.post<Campaign>(
+    api.post<CancelCampaignResponse>(
       `/api/v1/campaigns/${campaignId}/fetch-streams`,
       {},
     ),
@@ -66,7 +66,7 @@ export const endpoints = {
   pushStream: (streamId: number) =>
     api.post<Campaign>(`/api/v1/streams/${streamId}/push`, {}),
   cancelStream: (streamId: number) =>
-    api.post<Campaign>(`/api/v1/streams/${streamId}/cancel`, {}),
+    api.post<CancelCampaignResponse>(`/api/v1/streams/${streamId}/cancel`, {}),
   // Campaign-level discard. Returns the updated campaign, or `{ deleted: true }`
   // when a never-pushed local draft campaign was discarded entirely.
   cancelCampaign: (campaignId: number) =>

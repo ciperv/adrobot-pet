@@ -5,6 +5,7 @@ and fetch-from-Keitaro. All routes live under ``/api/v1``.
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -14,9 +15,21 @@ from app.models.campaign import Campaign
 from app.models.stream import Stream
 from app.schemas.campaign import CampaignOut, OfferAdd, OfferPatch
 from app.services import editor_service
-from app.services.editor_service import EditorError
+from app.services.editor_service import CampaignGone, EditorError
 from app.services.keitaro_client import KeitaroAPIError
 from app.services.share_calculator import ShareCalculationError
+
+
+def _gone_response(exc: CampaignGone) -> JSONResponse:
+    """Build a clear response for a campaign/stream deleted in Keitaro (404)."""
+
+    return JSONResponse(
+        status_code=status.HTTP_200_OK,
+        content={
+            "detail": f"Campaign #{exc.keitaro_id} no longer exists in Keitaro",
+            "deleted": True,
+        },
+    )
 
 router = APIRouter()
 
@@ -201,6 +214,8 @@ async def cancel_stream_endpoint(
     client = request.app.state.keitaro_client
     try:
         return await editor_service.cancel_stream(db, stream, client)
+    except CampaignGone as exc:
+        return _gone_response(exc)
     except KeitaroAPIError as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -243,6 +258,8 @@ async def fetch_streams_endpoint(
     client = request.app.state.keitaro_client
     try:
         return await editor_service.fetch_streams(db, campaign, client)
+    except CampaignGone as exc:
+        return _gone_response(exc)
     except EditorError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT, detail=str(exc)

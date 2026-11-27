@@ -79,9 +79,21 @@ export interface HealthResponse {
   status: string;
 }
 
-// Response of POST /api/v1/campaigns/{id}/cancel.
-// Either the full updated campaign, or a `deleted` marker when a never-pushed
-// local draft campaign was discarded.
+// Response of a campaign-level or stream-level cancel / fetch-streams call.
+// Either the full updated campaign, or a `deleted` marker when the campaign was
+// a never-pushed local draft (discarded) OR no longer exists in Keitaro (404).
 export type CancelCampaignResponse =
   | Campaign
   | { detail: string; deleted: true };
+
+// Type guard for the `{ deleted: true }` marker.
+export function isDeletedResponse(
+  res: CancelCampaignResponse | null | undefined,
+): res is { detail: string; deleted: true } {
+  return (
+    res != null &&
+    typeof res === "object" &&
+    "deleted" in res &&
+    (res as { deleted: unknown }).deleted === true
+  );
+}

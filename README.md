@@ -120,6 +120,8 @@ React 18 + Vite + TypeScript + TailwindCSS. Вся визуальная сист
 | `name` | `str` | Имя потока. |
 | `position` | `int` | Позиция (`1` или `2`). |
 | `schema` | `str` | `"redirect"` или `"landings"`. |
+| `redirect_url` | `str \| None` (`String(2048)`) | Редирект-таргет потока `redirect`. Шлётся в Keitaro как **`action_payload`** (плоская строка URL, не `action_options`). `NULL` → фоллбэк на константу `REDIRECT_URL = "https://google.com"`. У `landings` всегда `NULL`. |
+| `geo_filters` | `str \| None` (`String(255)`) | CSV кодов стран для country accept-фильтра редирект-потока (например `"MX,AU,RO"`). `NULL` → фоллбэк на `campaign.geo`. У `landings` всегда `NULL`. |
 | `is_dirty` | `bool` | Флаг несохранённых изменений (в UI — янтарный, активны `Push`/`Cancel`). |
 
 ### `stream_offers` (модель `StreamOffer`)
@@ -255,6 +257,7 @@ alembic history                             # история ревизий
 | `0001_initial` | Базовая схема: `campaigns`, `streams`, `stream_offers` (с native-enum `offer_status`). |
 | `0002_nullable_keitaro_id` | Делает `campaigns.keitaro_id` и `streams.keitaro_id` **nullable** (`ALTER COLUMN ... DROP NOT NULL`) для локальных черновиков. Уникальные индексы сохраняются — Postgres допускает несколько `NULL`. |
 | `0003_campaign_is_deleted` | Добавляет `campaigns.is_deleted` (`boolean NOT NULL server_default false`) — флаг отложенного удаления (PENDING DELETE). |
+| `0004_stream_redirect_config` | Добавляет `streams.redirect_url` (`varchar(2048) null`) и `streams.geo_filters` (`varchar(255) null`) — конфиг редирект-потока (URL + country-фильтр). |
 
 ---
 
@@ -307,6 +310,7 @@ Keitaro, пока пользователь не нажмёт **Push to KT**. Ф�
 | **Remove Offer** | `POST .../offers/{offer_id}/remove` | Мягкое удаление: `status = removed`, `current_share = 0`, `is_pinned = False`, перераспределяет вес, `is_dirty = True`. |
 | **Bring Back** | `POST .../offers/{offer_id}/bring-back` | Возвращает `removed` → `active`, пересчитывает веса, `is_dirty = True`. |
 | **Pin / Share** | `PATCH .../offers/{offer_id}` | Задаёт `current_share` (валидируется/зажимается) и/или `is_pinned`, пересчитывает, `is_dirty = True`. |
+| **Update Stream Config** | `PATCH /streams/{stream_id}` | Локальная правка редирект-конфига потока: `redirect_url` и/или `geo_filters` (CSV стран). Проставляет `is_dirty = True`, Keitaro **не** вызывается. Тело `{redirect_url?, geo_filters?}` (хотя бы одно). `404`, если потока нет. Push/Cancel затем синхронизируют через существующие пути. У `landings`-потоков поля остаются `NULL`. |
 | **Push to KT (поток)** | `POST /streams/{stream_id}/push` | **Запись в Keitaro только этого потока.** Если кампания ещё не на сервере (`keitaro_id = NULL`) — сначала `POST /campaigns`, затем `POST /streams` **только для целевого потока** (соседние остаются локальными черновиками: `keitaro_id = NULL`, `is_dirty = True`). Если кампания уже на сервере — строго `PUT /streams/{keitaro_id}` целевого потока (соседи не трогаются). На успехе у целевого потока `synced_* = current/status`, `is_dirty = False`. При любой ошибке Keitaro — откат (без частичного коммита `keitaro_id`), `is_dirty` остаётся `True`, **HTTP 502**. |
 | **Push All (кампания)** | `POST /campaigns/{campaign_id}/push` | Пуш **всей** кампании. Если `is_deleted = true` — **удаляет** кампанию: `DELETE /campaigns/{keitaro_id}` в Keitaro (404 игнорируется) + удаление локально, ответ `{"detail": "Campaign #N deleted from Keitaro", "deleted": true}`. Если черновик (`keitaro_id = NULL`) — создаёт кампанию + **все** потоки. Если уже в Keitaro — пушит только `is_dirty`-потоки (чистые не трогает). Одна транзакция; ошибка Keitaro → откат + **502**. |
 | **Delete (кампания, отложенное)** | `DELETE /campaigns/{campaign_id}` | **Локальный deferred-delete.** Черновик (`keitaro_id = NULL`) удаляется сразу (`{"detail": "Draft campaign deleted", "deleted": true}`). Запушенная кампания помечается `is_deleted = true` + `is_dirty = true` **без обращения к Keitaro** и возвращается как `CampaignOut`; реальное удаление — при следующем **Push All**, а **Cancel** восстанавливает её из живого сервера. |
@@ -327,6 +331,13 @@ Keitaro, пока пользователь не нажмёт **Push to KT**. Ф�
 - Локальные офферы, добавленные и ни разу не пушившиеся (`synced_status = None`),
   удаляются.
 - Каждый затронутый поток помечается `is_dirty = False`.
+
+> **Redirect-поток (`schema = "redirect"`):** целевой URL передаётся в Keitaro
+> полем **`action_payload`** (плоская строка, по умолчанию `https://google.com`),
+> а country accept-фильтр — из `stream.geo_filters` (CSV) с фоллбэком на
+   > `campaign.geo`. При Fetch/cancel/fetch-all `action_payload` и country-фильтр
+> парсятся обратно в `stream.redirect_url` / `stream.geo_filters`. Это именно то,
+> что отображается в поле «URL» на вкладке «Схема» в админке Keitaro.
 
 > **Примечание о Cancel и Pin:** в БД нет колонки `synced_pinned`, поэтому
 > Cancel также сбрасывает `is_pinned = False` на всех откатываемых офферах —
@@ -354,6 +365,7 @@ Keitaro, пока пользователь не нажмёт **Push to KT**. Ф�
 | `POST` | `/campaigns/{campaign_id}/streams/{stream_id}/offers/{offer_id}/remove` | **Remove Offer** (мягкое удаление). |
 | `POST` | `/campaigns/{campaign_id}/streams/{stream_id}/offers/{offer_id}/bring-back` | **Bring Back** (`removed` → `active`). Конфликт (уже active) → `409`. |
 | `PATCH` | `/campaigns/{campaign_id}/streams/{stream_id}/offers/{offer_id}` | Задать `current_share` и/или `is_pinned`. Тело: `{current_share?, is_pinned?}`. Невозможная математика → `422`. |
+| `PATCH` | `/streams/{stream_id}` | **Update Stream Config**: правка `redirect_url` / `geo_filters` редирект-потока (локально, `is_dirty = True`). Тело: `{redirect_url?, geo_filters?}`. `404`, если потока нет. |
 | `POST` | `/streams/{stream_id}/cancel` | **Cancel (поток)**: удалить непушившийся черновик или перезаписать из живого Keitaro. Ошибка Keitaro → `502`. |
 | `POST` | `/streams/{stream_id}/push` | **Push to KT (поток)**: запись **только этого потока**. Черновик → `POST /campaigns` + `POST /streams` только целевого потока (соседи остаются черновиками); иначе `PUT /streams/{keitaro_id}` целевого. Ошибка Keitaro → `502` (черновик остаётся dirty). |
 | `POST` | `/campaigns/{campaign_id}/push` | **Push All (кампания)**: `is_deleted` → `DELETE` в Keitaro (404 игнор) + удаление локально (`{"deleted": true}`); черновик → создать кампанию + все потоки; иначе пушить только `is_dirty`-потоки. Ошибка Keitaro → `502`. |
@@ -407,13 +419,15 @@ pytest -q
 
 Сюита покрывает чистую математику весов (`share_calculator`), редакцию секретов
 в ошибках (`error_handling`) и **local-first** интеграцию (`local_first` +
-`push_all_delete_fetch`, через `TestClient` + temp-SQLite + fake Keitaro без
-сети): создание черновика без записи в Keitaro, **поточечный Push** (создаёт
-кампанию + только целевой поток; сосед остаётся черновиком; на существующей —
-`PUT` только целевого), **Push All** (создание всего черновика / пуш только
-dirty-потоков / очистка pending-delete с игнором 404), **отложенное удаление**
-(черновик исчезает сразу; запушенная → `is_deleted` без вызова Keitaro; Cancel
-восстанавливает), **Fetch All** (создание/обновление/пропуск dirty/deleted,
-сводка счётчиков, игнор 404), удаление непушившихся черновиков при Cancel,
+`push_all_delete_fetch` + `redirect_config`, через `TestClient` + temp-SQLite +
+fake Keitaro без сети): создание черновика без записи в Keitaro, **поточечный
+Push** (создаёт кампанию + только целевой поток; сосед остаётся черновиком; на
+существующей — `PUT` только целевого), **Push All** (создание всего черновика /
+пуш только dirty-потоков / очистка pending-delete с игнором 404), **отложенное
+удаление** (черновик исчезает сразу; запушенная → `is_deleted` без вызова Keitaro;
+Cancel восстанавливает), **Fetch All** (создание/обновление/пропуск dirty/deleted,
+сводка счётчиков, игнор 404), **redirect-конфиг** (`action_payload` = URL +
+country-фильтр из `geo_filters` при создании/обновлении потока, парсинг обратно
+при Fetch, `PATCH /streams/{id}`), удаление непушившихся черновиков при Cancel,
 перезапись из живого сервера, и регрессию MissingGreenlet (сериализация
 `CampaignOut` со вложенными `offers` без 500).

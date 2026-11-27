@@ -31,6 +31,7 @@ export function NewCampaignCard({
 }: NewCampaignCardProps) {
   const [name, setName] = useState("");
   const [geo, setGeo] = useState("");
+  const [redirectUrl, setRedirectUrl] = useState("https://google.com");
   const [offer, setOffer] = useState<OfferRef | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [domainId, setDomainId] = useState("");
@@ -47,6 +48,7 @@ export function NewCampaignCard({
       name: name.trim(),
       geo: geo.trim(),
       offer_id: offer.id,
+      redirect_url: redirectUrl.trim() === "" ? "https://google.com" : redirectUrl.trim(),
     };
     if (domainId) {
       payload.domain_id = Number(domainId);
@@ -104,6 +106,19 @@ export function NewCampaignCard({
             value={geo}
             onChange={(e) => setGeo(e.target.value)}
             placeholder="MX,AU,RO"
+            className="w-full rounded-lg border border-input-border bg-input px-3 py-2 font-mono text-sm text-gray-100 placeholder:text-gray-500 focus:border-emerald/60 focus:outline-none"
+          />
+        </div>
+
+        <div>
+          <label className="mb-1 block text-xs font-medium text-gray-400">
+            Redirect URL
+          </label>
+          <input
+            type="text"
+            value={redirectUrl}
+            onChange={(e) => setRedirectUrl(e.target.value)}
+            placeholder="https://google.com"
             className="w-full rounded-lg border border-input-border bg-input px-3 py-2 font-mono text-sm text-gray-100 placeholder:text-gray-500 focus:border-emerald/60 focus:outline-none"
           />
         </div>

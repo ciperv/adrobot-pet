@@ -10,6 +10,7 @@ import type {
   OfferRef,
   OfferUpdatePayload,
   TrafficSourceRef,
+  UpdateStreamConfigPayload,
 } from "./types";
 
 export const endpoints = {
@@ -73,6 +74,9 @@ export const endpoints = {
     api.post<Campaign>(`/api/v1/streams/${streamId}/push`, {}),
   cancelStream: (streamId: number) =>
     api.post<CancelCampaignResponse>(`/api/v1/streams/${streamId}/cancel`, {}),
+  // Update a redirect stream's target URL / country filter (marks it dirty).
+  updateStreamConfig: (streamId: number, body: UpdateStreamConfigPayload) =>
+    api.patch<Campaign>(`/api/v1/streams/${streamId}`, body),
   // Campaign-level discard. Returns the updated campaign, or `{ deleted: true }`
   // when a never-pushed local draft campaign was discarded entirely.
   cancelCampaign: (campaignId: number) =>

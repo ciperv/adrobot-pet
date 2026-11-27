@@ -290,6 +290,39 @@ async def update_offer(
         raise
 
 
+async def update_stream_config(
+    db: AsyncSession,
+    stream: Stream,
+    *,
+    redirect_url: str | None = None,
+    geo_filters: str | None = None,
+) -> Campaign:
+    """Patch a stream's redirect config (URL and/or geo filters); mark dirty.
+
+    Local-only: nothing is written to Keitaro. The change sets
+    ``stream.is_dirty = True`` so the existing Push/Cancel paths synchronise it
+    (Push sends the new ``action_payload`` + country filter). At least one field
+    must be supplied.
+    """
+
+    if redirect_url is None and geo_filters is None:
+        raise EditorError(
+            "Provide 'redirect_url' and/or 'geo_filters' to patch."
+        )
+
+    try:
+        if redirect_url is not None:
+            stream.redirect_url = redirect_url
+        if geo_filters is not None:
+            stream.geo_filters = geo_filters
+        stream.is_dirty = True
+        await _commit(db)
+        return await _reload_campaign(db, stream.campaign_id)
+    except Exception:
+        await _rollback(db)
+        raise
+
+
 # --------------------------------------------------------------------------- #
 # Cancel (rollback) — live server read, or delete a never-pushed draft
 # --------------------------------------------------------------------------- #
@@ -308,6 +341,45 @@ async def _safe_offer_names(client: KeitaroClient) -> dict[int, str]:
     return names
 
 
+def _kt_redirect_url(kt_stream: dict[str, Any]) -> str | None:
+    """Extract the redirect URL from a Keitaro stream's ``action_payload``.
+
+    Handles the plain-string form and, defensively, a dict variant (some Keitaro
+    builds nest the URL under ``url`` / ``value``). Never raises: returns
+    ``None`` when the field is absent/odd so the caller keeps the existing value.
+    """
+
+    if "action_payload" not in kt_stream:
+        return None
+    payload = kt_stream.get("action_payload")
+    if isinstance(payload, str):
+        return payload or None
+    if isinstance(payload, dict):
+        for key in ("url", "value"):
+            value = payload.get(key)
+            if isinstance(value, str) and value:
+                return value
+        return str(payload)
+    return None
+
+
+def _kt_country_csv(kt_stream: dict[str, Any]) -> str | None:
+    """Join a Keitaro stream's country *accept* filter payload into a CSV.
+
+    Returns ``None`` when no ``{name: country, mode: accept}`` filter is present
+    so the caller keeps the existing ``geo_filters`` value.
+    """
+
+    for flt in kt_stream.get("filters") or []:
+        if not isinstance(flt, dict):
+            continue
+        if flt.get("name") == "country" and flt.get("mode") == "accept":
+            payload = flt.get("payload")
+            if isinstance(payload, list):
+                return ",".join(str(code) for code in payload)
+    return None
+
+
 async def _apply_kt_to_stream(
     db: AsyncSession,
     stream: Stream,
@@ -323,9 +395,23 @@ async def _apply_kt_to_stream(
     * Local ``active`` offers absent from Keitaro become ``removed`` /
       ``synced_status=removed`` with zeroed weights and ``is_pinned=False``.
 
+    For a ``redirect`` stream the redirect target (``action_payload``) and the
+    country *accept* filter are also mirrored back onto the local stream
+    (``redirect_url`` / ``geo_filters``); landings streams leave them untouched.
+
     The caller is responsible for setting ``stream.is_dirty = False`` and
     committing.
     """
+
+    # Mirror the redirect configuration (redirect streams only). Never raises on
+    # missing/odd shapes — the existing local value is kept when absent.
+    if stream.schema == "redirect":
+        url = _kt_redirect_url(kt_stream)
+        if url is not None:
+            stream.redirect_url = url
+        geo_csv = _kt_country_csv(kt_stream)
+        if geo_csv is not None:
+            stream.geo_filters = geo_csv
 
     kt_offer_map = _kt_offers(kt_stream)
 
@@ -507,10 +593,27 @@ async def cancel_campaign(
 # --------------------------------------------------------------------------- #
 # Push to Keitaro — the ONLY write path
 # --------------------------------------------------------------------------- #
-def _country_filter(campaign: Campaign) -> list[dict[str, Any]]:
-    if not campaign.geo:
+def _parse_geo_csv(value: str | None) -> list[str]:
+    """Parse a comma-separated country string into an upper-cased list."""
+
+    if not value:
         return []
-    return [{"name": "country", "mode": "accept", "payload": campaign.geo}]
+    return [code.strip().upper() for code in value.split(",") if code.strip()]
+
+
+def _redirect_country_filter(
+    stream: Stream, campaign: Campaign
+) -> list[dict[str, Any]]:
+    """Country *accept* filter for a redirect stream.
+
+    Uses the stream's own ``geo_filters`` (CSV) when present, otherwise falls
+    back to the campaign geo (the create-time default).
+    """
+
+    geo = _parse_geo_csv(stream.geo_filters) or campaign.geo
+    if not geo:
+        return []
+    return [{"name": "country", "mode": "accept", "payload": geo}]
 
 
 def _active_offer_payload(stream: Stream) -> list[dict[str, Any]]:
@@ -552,8 +655,11 @@ def _build_stream_payload(
     if include_campaign:
         payload["campaign_id"] = campaign.keitaro_id
     if stream.schema == "redirect":
-        payload["action_options"] = {"url": REDIRECT_URL}
-        payload["filters"] = _country_filter(campaign)
+        # The Keitaro admin reads the redirect target from ``action_payload`` (a
+        # plain URL string), not ``action_options``. Fall back to the service
+        # constant when the stream has no URL configured.
+        payload["action_payload"] = stream.redirect_url or REDIRECT_URL
+        payload["filters"] = _redirect_country_filter(stream, campaign)
     else:  # landings
         payload["offers"] = _active_offer_payload(stream)
     return payload

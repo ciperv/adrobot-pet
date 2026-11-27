@@ -1,12 +1,20 @@
-import { useState } from "react";
-import type { OfferRef, Stream, StreamOffer } from "../api";
+import { useEffect, useState } from "react";
+import type {
+  OfferRef,
+  Stream,
+  StreamOffer,
+  UpdateStreamConfigPayload,
+} from "../api";
 import { Button } from "./Button";
 import { OfferAutocomplete } from "./OfferAutocomplete";
 import { OffersTable } from "./OffersTable";
 import { RemovedOffers } from "./RemovedOffers";
 
+const DEFAULT_REDIRECT_URL = "https://google.com";
+
 interface StreamCardProps {
   stream: Stream;
+  campaignGeo: string[];
   offers: OfferRef[];
   offersLoading: boolean;
   isPending: (key: string) => boolean;
@@ -15,12 +23,14 @@ interface StreamCardProps {
   onTogglePin: (offer: StreamOffer) => void;
   onRemove: (offer: StreamOffer) => void;
   onBringBack: (offer: StreamOffer) => void;
+  onUpdateConfig: (body: UpdateStreamConfigPayload) => void;
   onPush: () => void;
   onCancel: () => void;
 }
 
 export function StreamCard({
   stream,
+  campaignGeo,
   offers,
   offersLoading,
   isPending,
@@ -29,16 +39,35 @@ export function StreamCard({
   onTogglePin,
   onRemove,
   onBringBack,
+  onUpdateConfig,
   onPush,
   onCancel,
 }: StreamCardProps) {
   const streamOffers = stream.offers ?? [];
   const dirty = stream.is_dirty;
+  const isRedirect = stream.schema === "redirect";
   const [pickedOffer, setPickedOffer] = useState<OfferRef | null>(null);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+
+  // Local editable config for the redirect stream. Seeded from server truth and
+  // re-synced whenever the server values change (e.g. after Push / Cancel).
+  const campaignGeoStr = campaignGeo.join(",");
+  const [redirectUrl, setRedirectUrl] = useState(
+    stream.redirect_url ?? DEFAULT_REDIRECT_URL,
+  );
+  const [geoInput, setGeoInput] = useState(
+    stream.geo_filters ?? campaignGeoStr,
+  );
+
+  useEffect(() => {
+    setRedirectUrl(stream.redirect_url ?? DEFAULT_REDIRECT_URL);
+    setGeoInput(stream.geo_filters ?? campaignGeoStr);
+  }, [stream.redirect_url, stream.geo_filters, campaignGeoStr]);
 
   const pushing = isPending(`push:${stream.id}`);
   const cancelling = isPending(`cancel:${stream.id}`);
   const adding = isPending(`add:${stream.id}`);
+  const configPending = isPending(`config:${stream.id}`);
 
   async function addPicked() {
     if (!pickedOffer || adding) {
@@ -52,6 +81,76 @@ export function StreamCard({
       setPickedOffer(null);
     }
   }
+
+  // Persist the redirect config only when a field actually changed, so a plain
+  // focus/blur does not needlessly mark the stream dirty.
+  function commitConfig() {
+    if (configPending) {
+      return;
+    }
+    const body: UpdateStreamConfigPayload = {};
+    const nextRedirect =
+      redirectUrl.trim() === "" ? DEFAULT_REDIRECT_URL : redirectUrl.trim();
+    const currentRedirect = stream.redirect_url ?? DEFAULT_REDIRECT_URL;
+    const nextGeo = geoInput.trim();
+    const currentGeo = stream.geo_filters ?? campaignGeoStr;
+
+    if (nextRedirect !== currentRedirect) {
+      body.redirect_url = nextRedirect;
+    }
+    if (nextGeo !== currentGeo) {
+      body.geo_filters = nextGeo;
+    }
+    if (Object.keys(body).length === 0) {
+      return;
+    }
+    onUpdateConfig(body);
+  }
+
+  function onConfigKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
+    if (e.key === "Enter") {
+      e.currentTarget.blur();
+    }
+  }
+
+  const offersUi = (
+    <>
+      <OffersTable
+        offers={streamOffers}
+        isPending={isPending}
+        onShareChange={onShareChange}
+        onTogglePin={onTogglePin}
+        onRemove={onRemove}
+      />
+
+      <div className="mt-3 flex items-end gap-2">
+        <div className="min-w-0 flex-1">
+          <label className="mb-1 block text-xs font-medium text-gray-400">
+            Add Offer
+          </label>
+          <OfferAutocomplete
+            offers={offers}
+            loading={offersLoading}
+            selectedId={pickedOffer?.id ?? null}
+            onSelect={setPickedOffer}
+          />
+        </div>
+        <Button
+          variant="secondary"
+          onClick={addPicked}
+          disabled={!pickedOffer || adding}
+        >
+          {adding ? "Adding…" : "Add"}
+        </Button>
+      </div>
+
+      <RemovedOffers
+        offers={streamOffers}
+        isPending={isPending}
+        onBringBack={onBringBack}
+      />
+    </>
+  );
 
   return (
     <div
@@ -98,42 +197,74 @@ export function StreamCard({
         </div>
       </div>
 
-      <div className="mt-3">
-        <OffersTable
-          offers={streamOffers}
-          isPending={isPending}
-          onShareChange={onShareChange}
-          onTogglePin={onTogglePin}
-          onRemove={onRemove}
-        />
-
-        <div className="mt-3 flex items-end gap-2">
-          <div className="min-w-0 flex-1">
+      {isRedirect ? (
+        <div className="mt-3 space-y-3">
+          <div>
             <label className="mb-1 block text-xs font-medium text-gray-400">
-              Add Offer
+              Redirect URL
             </label>
-            <OfferAutocomplete
-              offers={offers}
-              loading={offersLoading}
-              selectedId={pickedOffer?.id ?? null}
-              onSelect={setPickedOffer}
+            <input
+              type="text"
+              value={redirectUrl}
+              onChange={(e) => setRedirectUrl(e.target.value)}
+              onBlur={commitConfig}
+              onKeyDown={onConfigKeyDown}
+              disabled={configPending}
+              placeholder={DEFAULT_REDIRECT_URL}
+              className="w-full rounded-lg border border-input-border bg-input px-3 py-2 font-mono text-sm text-gray-100 placeholder:text-gray-500 focus:border-emerald/60 focus:outline-none disabled:opacity-60"
             />
           </div>
-          <Button
-            variant="secondary"
-            onClick={addPicked}
-            disabled={!pickedOffer || adding}
-          >
-            {adding ? "Adding…" : "Add"}
-          </Button>
-        </div>
 
-        <RemovedOffers
-          offers={streamOffers}
-          isPending={isPending}
-          onBringBack={onBringBack}
-        />
-      </div>
+          <div>
+            <label className="mb-1 block text-xs font-medium text-gray-400">
+              Geo (Countries)
+            </label>
+            <input
+              type="text"
+              value={geoInput}
+              onChange={(e) => setGeoInput(e.target.value)}
+              onBlur={commitConfig}
+              onKeyDown={onConfigKeyDown}
+              disabled={configPending}
+              placeholder="MX,AU,RO"
+              className="w-full rounded-lg border border-input-border bg-input px-3 py-2 font-mono text-sm text-gray-100 placeholder:text-gray-500 focus:border-emerald/60 focus:outline-none disabled:opacity-60"
+            />
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setAdvancedOpen((v) => !v)}
+            className="flex items-center gap-1 text-xs font-medium text-gray-400 hover:text-gray-200"
+          >
+            <svg
+              width="12"
+              height="12"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              className={
+                advancedOpen
+                  ? "rotate-90 transition-transform"
+                  : "transition-transform"
+              }
+            >
+              <path d="M9 18l6-6-6-6" />
+            </svg>
+            Advanced
+          </button>
+
+          {advancedOpen && (
+            <div className="rounded-lg border border-input-border bg-input/30 p-3">
+              {offersUi}
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="mt-3">{offersUi}</div>
+      )}
     </div>
   );
 }

@@ -191,6 +191,10 @@ async def create_campaign(
             name=stream1_name,
             position=1,
             schema="redirect",
+            # Persist the chosen redirect target + geo on the stream so the UI
+            # can edit them and Push sends action_payload + a country filter.
+            redirect_url=data.redirect_url or REDIRECT_URL,
+            geo_filters=",".join(geo),
             is_dirty=True,
         )
         stream2 = Stream(

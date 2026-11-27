@@ -28,6 +28,10 @@ export interface Stream {
   position: number;
   schema: string;
   is_dirty: boolean;
+  // Redirect target URL for a `redirect` stream (null until set / on landings).
+  redirect_url: string | null;
+  // Comma-separated country codes filter for a `redirect` stream (or null).
+  geo_filters: string | null;
   offers?: StreamOffer[];
 }
 
@@ -71,6 +75,15 @@ export interface CreateCampaignPayload {
   domain_id?: number;
   group_id?: number;
   traffic_source_id?: number;
+  // Redirect target for the stream-1 redirect (defaults to https://google.com).
+  redirect_url?: string;
+}
+
+// Body for `PATCH /api/v1/streams/{streamId}` — updates the redirect stream's
+// target URL and/or country filter, marking the stream dirty.
+export interface UpdateStreamConfigPayload {
+  redirect_url?: string;
+  geo_filters?: string;
 }
 
 export interface OfferUpdatePayload {

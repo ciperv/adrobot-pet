@@ -34,6 +34,8 @@
    * `name: str`
    * `position: int` (`1` или `2`)
    * `schema: str` (`"redirect"` или `"landings"`)
+   * `redirect_url: str | None` (`String(2048)`, nullable) — редирект-таргет потока `redirect`; шлётся в Keitaro как `action_payload` (плоская строка URL). `None` → фоллбэк на константу `REDIRECT_URL = "https://google.com"`. У `landings` всегда `None`.
+   * `geo_filters: str | None` (`String(255)`, nullable) — CSV кодов стран для country accept-фильтра редирект-потока (например `"MX,AU,RO"`). `None` → фоллбэк на `campaign.geo`. У `landings` всегда `None`.
    * `is_dirty: bool` (флаг несохранённых изменений конкретного потока; при `True` в UI подсвечивается янтарным цветом и активируются кнопки `Push to KT` и `Cancel`)
 3. **`StreamOffer`:**
    * `id: int` (локальный PK)
@@ -59,7 +61,7 @@
 * **Дефолты (только чтение справочников, best-effort):** Если `domain_id`, `group_id` или `traffic_source_id` не переданы, найти через Keitaro API домен `in.posdk.xyz` (на стенде отсутствует → первый доступный домен), группу `FORTESTS` и источник `FORTESTS`. `offer_name` берётся из справочника офферов (best-effort). Если Keitaro недоступен — id остаются `None` (разрешаются позже при Push), черновик всё равно создаётся.
 * **Что сохраняется локально (одна транзакция):**
   1. `Campaign(keitaro_id=None, ...)` с сохранёнными `domain_id`/`group_id`/`traffic_source_id` и `geo`.
-  2. **Поток 1** (`keitaro_id=None`, `position=1`, `schema="redirect"`, `is_dirty=True`). Редирект-таргет `https://google.com` — константа сервиса.
+  2. **Поток 1** (`keitaro_id=None`, `position=1`, `schema="redirect"`, `redirect_url=data.redirect_url or "https://google.com"`, `geo_filters=<geo CSV>`, `is_dirty=True`). Редирект-таргет и geo сохраняются на потоке и при Push уходят в Keitaro как `action_payload` + country accept-фильтр.
   3. **Поток 2** (`keitaro_id=None`, `position=2`, `schema="landings"`, `is_dirty=True`).
   4. Оффер на потоке 2 (`current_share=100`, `synced_share=0`, `status="active"`, `synced_status=None`, `is_pinned=False`).
   5. Кампания перезагружается через `selectinload(Campaign.streams).selectinload(Stream.offers)` и возвращается как `CampaignOut` (регрессия MissingGreenlet исключена).
@@ -76,6 +78,7 @@
   1. **Add Offer:** добавляет оффер (или восстанавливает из `removed` в `active`), пересчитывает веса, ставит `stream.is_dirty = True`.
   2. **Remove Offer:** мягкое удаление — переводит в `status = "removed"`, `current_share = 0`, `is_pinned = False`, перераспределяет вес среди оставшихся `active`, ставит `stream.is_dirty = True`.
   3. **Bring Back:** возвращает оффер из `removed` в `active`, пересчитывает веса, ставит `stream.is_dirty = True`.
+  3b. **Update Stream Config (PATCH `/streams/{stream_id}`, НОВЫЙ):** локальная правка редирект-конфига потока — `redirect_url` и/или `geo_filters` (CSV стран); проставляет `stream.is_dirty = True`; Keitaro НЕ вызывается. Тело `StreamConfigPatch {redirect_url?, geo_filters?}` (хотя бы одно). `404` если потока нет. Push/Cancel затем синхронизируют через существующие пути. У `landings`-потоков поля остаются `None`.
   4. **Cancel (поток, `POST /streams/{stream_id}/cancel`):**
      * Если `stream.keitaro_id is None` (непушившийся черновик): поток и его офферы **удаляются** из локальной БД (cascade).
      * Иначе: **чтение живого** состояния с сервера (`client.get_stream(keitaro_id)` → `GET /streams/{id}`) и перезапись локального черновика: KT-офферы upsert как `active` (`current_share=synced_share=share_from_kt`, `is_pinned=False`); локальные `active`-офферы, пропавшие из KT → `removed`/`synced_status=removed`/веса 0; локальные офферы с `synced_status is None` (не пушились) удаляются; `is_dirty=False`.
@@ -85,7 +88,7 @@
      * Ошибка Keitaro при cancel-запушенного → `502`, локальных изменений нет.
   6. **Push to KT (поток, `POST /streams/{stream_id}/push`, запись ОДНОГО потока):**
      * Загрузить поток + кампанию (`selectinload`). Собрать payload из **локального** черновика.
-     * Если `campaign.keitaro_id is None` (DRAFT): `POST /campaigns` (сохранённые name/alias/type/cost/domain/group/traffic_source), проставить `campaign.keitaro_id`. Затем `POST /streams` **ТОЛЬКО для целевого потока** (stream1 → redirect + country(geo) фильтр на `https://google.com`; stream2 → landings + его active-офферы), проставить `target.keitaro_id`. **Соседний поток остаётся локальным черновиком** (`keitaro_id=None`, `is_dirty=True`).
+     * Если `campaign.keitaro_id is None` (DRAFT): `POST /campaigns` (сохранённые name/alias/type/cost/domain/group/traffic_source), проставить `campaign.keitaro_id`. Затем `POST /streams` **ТОЛЬКО для целевого потока** (stream1 → redirect, `action_payload = stream.redirect_url or REDIRECT_URL` + country accept-фильтр из `stream.geo_filters` (CSV) с фоллбэком на `campaign.geo`; stream2 → landings + его active-офферы), проставить `target.keitaro_id`. **Соседний поток остаётся локальным черновиком** (`keitaro_id=None`, `is_dirty=True`).
      * Если `campaign.keitaro_id != None`: строго `PUT /streams/{target.keitaro_id}` целевого потока. Соседние потоки НЕ трогаются. Старый цикл «создать все недостающие соседние потоки» из поточечного пути удалён.
      * На успехе: у целевого потока `synced_share=current_share`, `synced_status=status`, `is_dirty=False`. Коммит; reload; `CampaignOut`.
      * При **любой** ошибке Keitaro: rollback (без частичного коммита `keitaro_id`), `is_dirty` остаётся `True`, поднимается `KeitaroAPIError` → `502` (redacted).
@@ -102,6 +105,7 @@
      * Существующие в KT офферы обновляет/создаёт как `active` (`synced_share = current_share = share_from_kt`).
      * Офферы, которые в локальной БД были `active`, но пропали из ответа KT, переводит в `status = "removed"`, `synced_status = "removed"`, `current_share = 0`, `synced_share = 0`.
      * Сбрасывает `stream.is_dirty = False`.
+      * Для `redirect`-потока дополнительно парсит `action_payload` (строка URL; dict-вариант → ключи `url`/`value` или `str()`) в `stream.redirect_url` и country accept-фильтр (`name=="country"`, `mode=="accept"`) → CSV в `stream.geo_filters`. Не rais-ит на кривых/отсутствующих полях (оставляет прежнее значение). `landings`-потоки не трогают эти поля.
   10. **Fetch All from KT (`POST /campaigns/fetch-all` → JSON-сводка):**
       * `GET /campaigns`, затем для каждой кампании `GET /campaigns/{id}/streams` (с офферами).
       * Кампании нет локально (по `keitaro_id`) → создать (keitaro_id, name, alias, geo=[], `is_dirty=False`, `is_deleted=False`) + потоки (keitaro_id, name, position, schema, `is_dirty=False`) + офферы (active, `current=synced=share`, `synced_status=active`).

@@ -27,6 +27,15 @@ class Stream(Base):
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     position: Mapped[int] = mapped_column(Integer, nullable=False)
     schema: Mapped[str] = mapped_column(String(32), nullable=False)
+    # Redirect target for a ``schema == "redirect"`` stream. Kept on the stream
+    # (not just a service constant) so the UI can edit it and Push/Cancel sync it
+    # via ``action_payload``. ``None`` for landings streams / never-configured
+    # drafts (push falls back to ``REDIRECT_URL``).
+    redirect_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    # Comma-separated country codes for the redirect stream's country *accept*
+    # filter (e.g. ``"MX,AU,RO"``). ``None`` -> fall back to the campaign geo at
+    # push time. ``None`` for landings streams.
+    geo_filters: Mapped[str | None] = mapped_column(String(255), nullable=True)
     is_dirty: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=text("false"), nullable=False
     )

@@ -1,4 +1,10 @@
-import type { Campaign, OfferRef, Stream, StreamOffer } from "../api";
+import type {
+  Campaign,
+  OfferRef,
+  Stream,
+  StreamOffer,
+  UpdateStreamConfigPayload,
+} from "../api";
 import { Button } from "./Button";
 import { StreamCard } from "./StreamCard";
 
@@ -12,6 +18,7 @@ interface StreamEditorProps {
   onTogglePin: (stream: Stream, offer: StreamOffer) => void;
   onRemove: (stream: Stream, offer: StreamOffer) => void;
   onBringBack: (stream: Stream, offer: StreamOffer) => void;
+  onUpdateConfig: (stream: Stream, body: UpdateStreamConfigPayload) => void;
   onPush: (stream: Stream) => void;
   onCancel: (stream: Stream) => void;
   onPushAll: (campaign: Campaign) => void;
@@ -29,6 +36,7 @@ export function StreamEditor({
   onTogglePin,
   onRemove,
   onBringBack,
+  onUpdateConfig,
   onPush,
   onCancel,
   onPushAll,
@@ -128,6 +136,7 @@ export function StreamEditor({
             <StreamCard
               key={stream.id}
               stream={stream}
+              campaignGeo={campaign?.geo ?? []}
               offers={offers}
               offersLoading={offersLoading}
               isPending={isPending}
@@ -136,6 +145,7 @@ export function StreamEditor({
               onTogglePin={(offer) => onTogglePin(stream, offer)}
               onRemove={(offer) => onRemove(stream, offer)}
               onBringBack={(offer) => onBringBack(stream, offer)}
+              onUpdateConfig={(body) => onUpdateConfig(stream, body)}
               onPush={() => onPush(stream)}
               onCancel={() => onCancel(stream)}
             />

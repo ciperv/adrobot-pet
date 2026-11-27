@@ -13,7 +13,7 @@ from sqlalchemy.orm import selectinload
 from app.core.database import get_db
 from app.models.campaign import Campaign
 from app.models.stream import Stream
-from app.schemas.campaign import CampaignOut, OfferAdd, OfferPatch
+from app.schemas.campaign import CampaignOut, OfferAdd, OfferPatch, StreamConfigPatch
 from app.services import editor_service
 from app.services.editor_service import CampaignGone, EditorError, stream_label
 from app.services.keitaro_client import KeitaroAPIError
@@ -206,6 +206,36 @@ async def patch_offer_endpoint(
 # --------------------------------------------------------------------------- #
 # Stream-level actions
 # --------------------------------------------------------------------------- #
+@router.patch(
+    "/streams/{stream_id}",
+    response_model=CampaignOut,
+    summary="Update a stream's redirect config (URL + geo filters)",
+)
+async def patch_stream_endpoint(
+    stream_id: int,
+    payload: StreamConfigPatch,
+    db: AsyncSession = Depends(get_db),
+) -> Campaign:
+    """Edit the redirect URL / geo filters of a stream (Stream 1).
+
+    Local-only: marks the stream dirty; Push/Cancel then sync it via the
+    existing paths. 404 if the stream does not exist.
+    """
+
+    stream = await _load_stream(db, stream_id)
+    try:
+        return await editor_service.update_stream_config(
+            db,
+            stream,
+            redirect_url=payload.redirect_url,
+            geo_filters=payload.geo_filters,
+        )
+    except EditorError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+
+
 @router.post(
     "/streams/{stream_id}/cancel",
     response_model=CampaignOut,

@@ -22,6 +22,13 @@ class CampaignCreate(BaseModel):
     domain_id: int | None = Field(default=None)
     group_id: int | None = Field(default=None)
     traffic_source_id: int | None = Field(default=None)
+    redirect_url: str | None = Field(
+        default="https://google.com",
+        description=(
+            "Redirect target for Stream 1 (schema='redirect'). Persisted on the "
+            "stream and sent to Keitaro as ``action_payload`` on push."
+        ),
+    )
 
 
 class OfferAdd(BaseModel):
@@ -31,6 +38,24 @@ class OfferAdd(BaseModel):
     offer_name: str | None = Field(
         default=None,
         description="Optional display name; defaults to the offer ID.",
+    )
+
+
+class StreamConfigPatch(BaseModel):
+    """Input payload for ``PATCH /api/v1/streams/{stream_id}`` (Module 2).
+
+    Edits the redirect configuration of a stream (Stream 1). Both fields are
+    optional; at least one must be supplied. The change marks the stream dirty;
+    the existing Push/Cancel paths then synchronise it with Keitaro.
+    """
+
+    redirect_url: str | None = Field(default=None)
+    geo_filters: str | None = Field(
+        default=None,
+        description=(
+            "Comma-separated country codes for the redirect country accept "
+            "filter, e.g. 'MX,AU,RO'."
+        ),
     )
 
 
@@ -75,6 +100,8 @@ class StreamOut(BaseModel):
     # Field is aliased to ``schema`` (its JSON/ORM name) to avoid shadowing
     # ``BaseModel.schema``.
     schema_: str = Field(alias="schema")
+    redirect_url: str | None
+    geo_filters: str | None
     is_dirty: bool
     offers: list[StreamOfferOut] = Field(default_factory=list)
 

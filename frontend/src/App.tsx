@@ -11,6 +11,7 @@ import {
   type Stream,
   type StreamOffer,
   type TrafficSourceRef,
+  type UpdateStreamConfigPayload,
 } from "./api";
 import { ActivityLogProvider, useActivityLog } from "./store/ActivityLogContext";
 import { TopBar, type ConnectionStatus } from "./components/TopBar";
@@ -399,6 +400,25 @@ function Workspace() {
     [selectedId, log, applyCampaign, runPending],
   );
 
+  // Update a redirect stream's target URL / country filter. The backend marks
+  // the stream dirty; Push to KT / Push All then syncs it, Cancel reverts.
+  const handleUpdateStreamConfig = useCallback(
+    async (stream: Stream, body: UpdateStreamConfigPayload) => {
+      const label = streamLabel(stream);
+      await runPending(`config:${stream.id}`, async () => {
+        log(`Updating redirect config for ${label}…`, "info");
+        try {
+          const updated = await endpoints.updateStreamConfig(stream.id, body);
+          applyCampaign(updated);
+          log(`Redirect config updated for ${label}`, "success");
+        } catch (err) {
+          log(`Update config failed — ${errorMessage(err)}`, "error");
+        }
+      });
+    },
+    [log, applyCampaign, runPending],
+  );
+
   const handlePush = useCallback(
     async (stream: Stream) => {
       const label = streamLabel(stream);
@@ -584,6 +604,7 @@ function Workspace() {
             onTogglePin={handleTogglePin}
             onRemove={handleRemove}
             onBringBack={handleBringBack}
+            onUpdateConfig={handleUpdateStreamConfig}
             onPush={handlePush}
             onCancel={handleCancel}
             onPushAll={handlePushAll}

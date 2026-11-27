@@ -86,6 +86,7 @@ clamp/reject, and remove/bring-back recalculation).
 | POST | `/campaigns/{campaign_id}/streams/{stream_id}/offers/{offer_id}/remove` | **Remove Offer**: soft-remove (`status=removed`, `current_share=0`, `is_pinned=false`), recalc among the rest, mark dirty. |
 | POST | `/campaigns/{campaign_id}/streams/{stream_id}/offers/{offer_id}/bring-back` | **Bring Back**: `removed` → `active`, recalc, mark dirty. |
 | PATCH | `/campaigns/{campaign_id}/streams/{stream_id}/offers/{offer_id}` | Set `current_share` (validated/clamped) and/or `is_pinned`, recalc, mark dirty. Body: `{current_share?, is_pinned?}`. An explicit `current_share` without `is_pinned` **auto-pins** the offer so the value sticks. |
+| PATCH | `/streams/{stream_id}` | **Update redirect config** (Stream 1): set `redirect_url` and/or `geo_filters` (CSV country codes), mark dirty. Body: `{redirect_url?, geo_filters?}`. Push/Cancel then sync it. 404 if the stream is missing. |
 | POST | `/streams/{stream_id}/cancel` | **Cancel**: roll back to `synced_*` (`current_share=synced_share`, `status=synced_status`); delete rows with `synced_status=null`; reset `is_pinned=false`; `is_dirty=false`. |
 | POST | `/streams/{stream_id}/push` | **Push to KT**: `PUT /streams/{keitaro_id}` with the active offers' `current_share`; on success `synced_*=current/status`, `is_dirty=false`; on Keitaro error keeps dirty and returns HTTP 502. |
 | POST | `/campaigns/{campaign_id}/fetch-streams` | **Fetch from KT**: `GET /campaigns/{keitaro_id}/streams`; upsert active offers (`synced=current=share_from_kt`), create new ones (name resolved from the cached offers dictionary, falling back to the ID), mark local-active offers missing upstream as `removed` (zeroed); `is_dirty=false`. |
@@ -94,7 +95,7 @@ clamp/reject, and remove/bring-back recalculation).
 streams + offers, `selectinload`-ed after the mutation) so the frontend can
 re-apply the whole campaign tree from one consistent payload. The offer rows
 include `current_share`, `synced_share`, `is_pinned`, `status`, `synced_status`;
-streams include `is_dirty` and `campaign_id`.
+streams include `is_dirty`, `campaign_id`, `redirect_url` and `geo_filters`.
 
 ## Weight algorithm (`app/services/share_calculator.py`)
 
@@ -176,16 +177,20 @@ and are the first thing to re-check if a create call is rejected.
   "position": 1,
   "schema": "redirect",
   "action_type": "http",
-  "action_options": {"url": "https://google.com"},
+  "action_payload": "https://google.com",
   "filters": [{"name": "country", "mode": "accept", "payload": ["MX", "AU"]}]
 }
 ```
 - **verified**: `campaign_id`, `type`, `name`, `schema`, `action_type` are
   required; `type` ∈ {forced, regular, default}; `schema` ∈ {landings,
   redirect, action}; a filter is `{name, mode ∈ {accept, reject}, payload[]}`.
-- **assumption**: the redirect URL is carried in `action_options.url`
-  (the request schema exposes `action_options`, not `action_payload`). If the
-  stand reads the URL from `action_payload` instead, move it there.
+- **redirect target**: the URL is sent in `action_payload` (a plain URL string)
+  — this is what the Keitaro admin reads to populate the redirect URL field. The
+  target is persisted per-stream in `streams.redirect_url` (falls back to the
+  `https://google.com` constant when unset).
+- **country filter**: comes from the stream's own `streams.geo_filters`
+  (comma-separated codes) when present, otherwise falls back to the campaign
+  `geo`. Built as `[{"name": "country", "mode": "accept", "payload": [...]}]`.
 
 ### Stream 2 (landings) — `POST /streams`
 ```json

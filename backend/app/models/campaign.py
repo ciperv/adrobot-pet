@@ -17,8 +17,11 @@ class Campaign(Base):
     __tablename__ = "campaigns"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    keitaro_id: Mapped[int] = mapped_column(
-        Integer, unique=True, index=True, nullable=False
+    # Nullable: a locally-created draft has no Keitaro campaign yet (``None``)
+    # until the first "Push to KT" materialises it on the server. The unique
+    # index still holds because Postgres allows multiple ``NULL`` values.
+    keitaro_id: Mapped[int | None] = mapped_column(
+        Integer, unique=True, index=True, nullable=True
     )
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     alias: Mapped[str | None] = mapped_column(String(255), nullable=True)

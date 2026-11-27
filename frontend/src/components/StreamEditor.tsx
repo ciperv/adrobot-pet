@@ -1,4 +1,5 @@
 import type { Campaign, OfferRef, StreamOffer } from "../api";
+import { Button } from "./Button";
 import { StreamCard } from "./StreamCard";
 
 interface StreamEditorProps {
@@ -13,6 +14,7 @@ interface StreamEditorProps {
   onBringBack: (offer: StreamOffer) => void;
   onPush: (streamId: number) => void;
   onCancel: (streamId: number) => void;
+  onCancelCampaign: (campaign: Campaign) => void;
 }
 
 export function StreamEditor({
@@ -27,12 +29,20 @@ export function StreamEditor({
   onBringBack,
   onPush,
   onCancel,
+  onCancelCampaign,
 }: StreamEditorProps) {
   const streams = campaign?.streams ?? [];
+  const isDraft = campaign != null && campaign.keitaro_id == null;
+  // Campaign-level discard is available for a dirty draft or any dirty stream.
+  const canDiscardCampaign =
+    campaign != null &&
+    (campaign.keitaro_id == null || streams.some((s) => s.is_dirty));
+  const discardingCampaign =
+    campaign != null && isPending(`cancelCampaign:${campaign.id}`);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col rounded-xl border border-panel-border bg-panel p-4">
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between gap-3">
         <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-gray-400">
           <span className="text-emerald">
             <svg
@@ -51,9 +61,23 @@ export function StreamEditor({
           <span>Streams Editor</span>
         </div>
         {campaign && (
-          <span className="font-mono text-xs text-gray-500">
-            {campaign.name}
-          </span>
+          <div className="flex items-center gap-2">
+            {isDraft && (
+              <span className="rounded-full border border-dirty/40 bg-dirty/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-dirty">
+                Draft
+              </span>
+            )}
+            <span className="max-w-[16rem] truncate font-mono text-xs text-gray-500">
+              {campaign.name}
+            </span>
+            <Button
+              variant="danger"
+              onClick={() => onCancelCampaign(campaign)}
+              disabled={!canDiscardCampaign || discardingCampaign}
+            >
+              {discardingCampaign ? "Discarding…" : "Discard Changes"}
+            </Button>
+          </div>
         )}
       </div>
 

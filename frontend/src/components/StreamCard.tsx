@@ -71,7 +71,7 @@ export function StreamCard({
           <div className="mt-1 flex flex-wrap items-center gap-3 font-mono text-xs text-gray-500">
             <span>POS {stream.position}</span>
             <span>SCHEMA {stream.schema}</span>
-            <span>KT #{stream.keitaro_id}</span>
+            <span>KT #{stream.keitaro_id ?? "—"}</span>
           </div>
         </div>
 

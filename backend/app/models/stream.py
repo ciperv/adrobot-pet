@@ -19,8 +19,10 @@ class Stream(Base):
         nullable=False,
         index=True,
     )
-    keitaro_id: Mapped[int] = mapped_column(
-        Integer, unique=True, index=True, nullable=False
+    # Nullable: a locally-created draft stream has no Keitaro stream yet
+    # (``None``) until the first "Push to KT" creates it on the server.
+    keitaro_id: Mapped[int | None] = mapped_column(
+        Integer, unique=True, index=True, nullable=True
     )
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     position: Mapped[int] = mapped_column(Integer, nullable=False)

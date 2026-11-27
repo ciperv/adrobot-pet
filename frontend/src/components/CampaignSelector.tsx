@@ -6,6 +6,7 @@ interface CampaignSelectorProps {
   campaigns: Campaign[];
   loading: boolean;
   selectedId: number | null;
+  isDraft: boolean;
   onSelect: (id: number) => void;
   onFetch: () => void;
   fetching: boolean;
@@ -15,6 +16,7 @@ export function CampaignSelector({
   campaigns,
   loading,
   selectedId,
+  isDraft,
   onSelect,
   onFetch,
   fetching,
@@ -54,7 +56,7 @@ export function CampaignSelector({
           ) : (
             campaigns.map((c) => (
               <option key={c.id} value={c.id}>
-                {c.name} (KT #{c.keitaro_id})
+                {c.name} (KT #{c.keitaro_id ?? "DRAFT"})
               </option>
             ))
           )}
@@ -63,7 +65,10 @@ export function CampaignSelector({
         <Button
           variant="secondary"
           onClick={onFetch}
-          disabled={fetching || selectedId == null}
+          disabled={fetching || selectedId == null || isDraft}
+          title={
+            isDraft ? "Push the campaign to KT first" : undefined
+          }
           className="w-full"
         >
           {fetching ? "Fetching…" : "Fetch Streams from KT"}

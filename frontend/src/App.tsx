@@ -161,26 +161,6 @@ function Workspace() {
     [campaigns, selectedId],
   );
 
-  const handleCreate = useCallback(
-    async (payload: CreateCampaignPayload) => {
-      setCreating(true);
-      log(`Creating campaign "${payload.name}" (geo: ${payload.geo})…`, "info");
-      try {
-        const created = await endpoints.createCampaign(payload);
-        log(
-          `Campaign "${created.name}" created (KT #${created.keitaro_id})`,
-          "success",
-        );
-        await loadCampaigns(created.id);
-      } catch (err) {
-        log(`Failed to create campaign — ${errorMessage(err)}`, "error");
-      } finally {
-        setCreating(false);
-      }
-    },
-    [log, loadCampaigns],
-  );
-
   // Replace (or insert) a campaign in local state from a server response so the
   // UI always reflects backend truth (shares already recalculated server-side).
   const applyCampaign = useCallback((updated: Campaign) => {
@@ -194,6 +174,33 @@ function Workspace() {
       return next;
     });
   }, []);
+
+  const handleCreate = useCallback(
+    async (payload: CreateCampaignPayload) => {
+      setCreating(true);
+      log(`Creating campaign "${payload.name}" (geo: ${payload.geo})…`, "info");
+      try {
+        const created = await endpoints.createCampaign(payload);
+        // Local-first: the backend returns a DRAFT (keitaro_id == null). Open it
+        // in the editor immediately so the two draft streams show right away,
+        // then reconcile with the freshly reloaded list.
+        applyCampaign(created);
+        setSelectedId(created.id);
+        const ktLabel =
+          created.keitaro_id == null ? "DRAFT" : `KT #${created.keitaro_id}`;
+        log(
+          `Campaign "${created.name}" created as ${ktLabel} — local draft, not yet on Keitaro`,
+          "success",
+        );
+        await loadCampaigns(created.id);
+      } catch (err) {
+        log(`Failed to create campaign — ${errorMessage(err)}`, "error");
+      } finally {
+        setCreating(false);
+      }
+    },
+    [log, loadCampaigns, applyCampaign],
+  );
 
   const handleFetchStreams = useCallback(async () => {
     if (selectedId == null) {
@@ -249,7 +256,7 @@ function Workspace() {
           const updated = await endpoints.updateOffer(
             selectedId,
             offer.stream_id,
-            offer.id,
+            offer.offer_id,
             { current_share: share },
           );
           applyCampaign(updated);
@@ -277,7 +284,7 @@ function Workspace() {
           const updated = await endpoints.updateOffer(
             selectedId,
             offer.stream_id,
-            offer.id,
+            offer.offer_id,
             { is_pinned: nextPinned },
           );
           applyCampaign(updated);
@@ -304,7 +311,7 @@ function Workspace() {
           const updated = await endpoints.removeOffer(
             selectedId,
             offer.stream_id,
-            offer.id,
+            offer.offer_id,
           );
           applyCampaign(updated);
           log(`"${offer.offer_name}" removed`, "success");
@@ -327,7 +334,7 @@ function Workspace() {
           const updated = await endpoints.bringBackOffer(
             selectedId,
             offer.stream_id,
-            offer.id,
+            offer.offer_id,
           );
           applyCampaign(updated);
           log(`"${offer.offer_name}" brought back`, "success");
@@ -358,17 +365,60 @@ function Workspace() {
   const handleCancel = useCallback(
     async (streamId: number) => {
       await runPending(`cancel:${streamId}`, async () => {
-        log(`Cancelling changes on stream #${streamId}…`, "info");
+        log(`Reverting stream #${streamId} from Keitaro server…`, "info");
         try {
           const updated = await endpoints.cancelStream(streamId);
           applyCampaign(updated);
-          log(`Changes on stream #${streamId} reverted to synced state`, "success");
+          const remaining = (updated.streams ?? []).length;
+          log(
+            `Stream #${streamId} reverted — campaign now has ${remaining} stream(s) in sync with Keitaro`,
+            "success",
+          );
         } catch (err) {
           log(`Cancel failed — ${errorMessage(err)}`, "error");
         }
       });
     },
     [log, applyCampaign, runPending],
+  );
+
+  // Campaign-level discard (right column header). Enabled for a dirty draft
+  // (keitaro_id == null) or when any stream is_dirty. A never-pushed draft is
+  // discarded entirely (deleted:true) → clear selection + reload; otherwise the
+  // backend returns the refreshed campaign to apply in place.
+  const handleCancelCampaign = useCallback(
+    async (campaign: Campaign) => {
+      await runPending(`cancelCampaign:${campaign.id}`, async () => {
+        const isDraft = campaign.keitaro_id == null;
+        log(
+          isDraft
+            ? `Discarding draft campaign "${campaign.name}"… (no KT push yet)`
+            : `Reverting campaign "${campaign.name}" from Keitaro server…`,
+          "info",
+        );
+        try {
+          const res = await endpoints.cancelCampaign(campaign.id);
+          if (res != null && typeof res === "object" && "deleted" in res) {
+            log(
+              `Draft campaign "${campaign.name}" discarded (never pushed to Keitaro)`,
+              "success",
+            );
+            setSelectedId(null);
+            await loadCampaigns();
+            return;
+          }
+          applyCampaign(res);
+          const remaining = (res.streams ?? []).length;
+          log(
+            `Campaign "${campaign.name}" reverted — ${remaining} stream(s) now in sync with Keitaro`,
+            "success",
+          );
+        } catch (err) {
+          log(`Discard changes failed — ${errorMessage(err)}`, "error");
+        }
+      });
+    },
+    [log, applyCampaign, runPending, loadCampaigns],
   );
 
   return (
@@ -390,6 +440,7 @@ function Workspace() {
             campaigns={campaigns}
             loading={campaignsLoading}
             selectedId={selectedId}
+            isDraft={selectedCampaign?.keitaro_id == null}
             onSelect={setSelectedId}
             onFetch={handleFetchStreams}
             fetching={fetching}
@@ -410,6 +461,7 @@ function Workspace() {
             onBringBack={handleBringBack}
             onPush={handlePush}
             onCancel={handleCancel}
+            onCancelCampaign={handleCancelCampaign}
           />
         </div>
       </main>

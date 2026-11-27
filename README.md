@@ -67,7 +67,8 @@ backend/
     services/            # KeitaroClient, TTLCache, campaign_service (Модуль 1),
                          #   share_calculator (чистая математика весов),
                          #   editor_service (Модуль 2)
-  tests/                 # pytest-тесты (share_calculator + error_handling)
+  tests/                 # pytest: share_calculator, error_handling,
+                         #   local_first (интеграционные, SQLite + fake Keitaro)
   alembic/               # async env.py + versions/
   alembic.ini
   pytest.ini
@@ -97,7 +98,7 @@ React 18 + Vite + TypeScript + TailwindCSS. Вся визуальная сист
 | Поле | Тип | Описание |
 | --- | --- | --- |
 | `id` | `int` PK | Локальный первичный ключ. |
-| `keitaro_id` | `int` unique, indexed | ID кампании в Keitaro. |
+| `keitaro_id` | `int \| None` unique, indexed | ID кампании в Keitaro. **`NULL`** для локального черновика, пока кампания не «заматериализована» на сервере первым `Push to KT`. |
 | `name` | `str` | Имя кампании. |
 | `alias` | `str \| None` | URL-безопасный алиас (slug + 6 hex). |
 | `geo` | `JSONB` (`list[str]`) | Массив кодов стран, например `["MX", "AU", "RO"]`. |
@@ -114,7 +115,7 @@ React 18 + Vite + TypeScript + TailwindCSS. Вся визуальная сист
 | --- | --- | --- |
 | `id` | `int` PK | Локальный первичный ключ. |
 | `campaign_id` | `int` FK → `campaigns.id` | Владелец-кампания (`CASCADE`). |
-| `keitaro_id` | `int` unique, indexed | ID потока в Keitaro. |
+| `keitaro_id` | `int \| None` unique, indexed | ID потока в Keitaro. **`NULL`** для локального черновика, пока поток не создан на сервере первым `Push to KT`. |
 | `name` | `str` | Имя потока. |
 | `position` | `int` | Позиция (`1` или `2`). |
 | `schema` | `str` | `"redirect"` или `"landings"`. |
@@ -246,6 +247,13 @@ alembic history                             # история ревизий
 `alembic/env.py` берёт `DATABASE_URL` из настроек приложения (а не из
 `alembic.ini`), поэтому секреты не дублируются в конфиге.
 
+### Ревизии
+
+| Ревизия | Что делает |
+| --- | --- |
+| `0001_initial` | Базовая схема: `campaigns`, `streams`, `stream_offers` (с native-enum `offer_status`). |
+| `0002_nullable_keitaro_id` | Делает `campaigns.keitaro_id` и `streams.keitaro_id` **nullable** (`ALTER COLUMN ... DROP NOT NULL`) для локальных черновиков. Уникальные индексы сохраняются — Postgres допускает несколько `NULL`. |
+
 ---
 
 ## 7. Алгоритм расчёта весов (`share_calculator`)
@@ -286,9 +294,10 @@ alembic history                             # история ревизий
 
 ## 8. Двусторонняя синхронизация
 
-Локальная БД — это **черновик**. Ничего не уходит в Keitaro, пока пользователь
-не нажмёт **Push to KT**. Флаг `stream.is_dirty = True` подсвечивает поток с
-несохранёнными изменениями (янтарный в UI).
+Локальная БД — это **черновик (draft)**. `POST /campaigns` создаёт **только**
+локальный черновик и **не** обращается к Keitaro на запись. Ничего не уходит в
+Keitaro, пока пользователь не нажмёт **Push to KT**. Флаг `stream.is_dirty = True`
+подсвечивает поток с несохранёнными изменениями (янтарный в UI).
 
 | Действие | Эндпоинт | Что делает |
 | --- | --- | --- |
@@ -296,19 +305,22 @@ alembic history                             # история ревизий
 | **Remove Offer** | `POST .../offers/{offer_id}/remove` | Мягкое удаление: `status = removed`, `current_share = 0`, `is_pinned = False`, перераспределяет вес, `is_dirty = True`. |
 | **Bring Back** | `POST .../offers/{offer_id}/bring-back` | Возвращает `removed` → `active`, пересчитывает веса, `is_dirty = True`. |
 | **Pin / Share** | `PATCH .../offers/{offer_id}` | Задаёт `current_share` (валидируется/зажимается) и/или `is_pinned`, пересчитывает, `is_dirty = True`. |
-| **Push to KT** | `POST /streams/{stream_id}/push` | `PUT /streams/{keitaro_id}` с active-офферами и их `current_share`; на успехе `synced_* = current/status`, `is_dirty = False`. При ошибке Keitaro — откат, `is_dirty` остаётся `True`, **HTTP 502**. |
-| **Cancel** | `POST /streams/{stream_id}/cancel` | Откат к `synced_*` (`current_share = synced_share`, `status = synced_status`); строки с `synced_status = None` (добавлены локально, ни разу не пушились) удаляются; `is_dirty = False`. |
+| **Push to KT** | `POST /streams/{stream_id}/push` | **Единственный путь записи в Keitaro.** Если кампания ещё не на сервере (`keitaro_id = NULL`) — сначала `POST /campaigns`, затем `POST /streams` для каждого ещё не созданного потока (Stream 1 — redirect + country-фильтр, Stream 2 — landings + active-офферы), затем `PUT /streams/{keitaro_id}` целевого потока. На успехе `synced_* = current/status`, `is_dirty = False` (и для только что созданных соседних потоков). При любой ошибке Keitaro — откат (без частичного коммита `keitaro_id`), `is_dirty` остаётся `True`, **HTTP 502**. |
+| **Cancel (поток)** | `POST /streams/{stream_id}/cancel` | Если поток ни разу не пушился (`keitaro_id = NULL`) — локальный черновик потока (и его офферы) **удаляется**. Иначе — **чтение живого** состояния с сервера (`GET /streams/{id}`) и перезапись локального черновика из него (см. ниже). |
+| **Cancel (кампания)** | `POST /campaigns/{campaign_id}/cancel` | Если кампания ни разу не пушилась — **удаляется** целиком, ответ `{"detail": "Draft campaign discarded", "deleted": true}`. Иначе — `GET /campaigns/{keitaro_id}/streams` и перезапись всех локальных потоков/офферов из живого сервера. |
 | **Fetch from KT** | `POST /campaigns/{campaign_id}/fetch-streams` | `GET /campaigns/{keitaro_id}/streams` и разбор различий (см. ниже). |
 
-### Логика Fetch from KT (diff)
+### Логика Cancel / Fetch (diff с живым сервером)
 
 - Офферы, присутствующие в Keitaro, upsert'ятся как `active` с
-  `synced_share = current_share = share_from_kt`.
+  `synced_share = current_share = share_from_kt` и `is_pinned = False`.
 - Новые офферы Keitaro, ещё не отслеживаемые локально, создаются как `active`
   (имя берётся из кэшированного справочника офферов, иначе — числовой ID).
 - Локальные `active`-офферы, **пропавшие** из ответа Keitaro (удалены вручную в
   админке), переводятся в `status = removed`, `synced_status = removed`,
   веса обнуляются.
+- Локальные офферы, добавленные и ни разу не пушившиеся (`synced_status = None`),
+  удаляются.
 - Каждый затронутый поток помечается `is_dirty = False`.
 
 > **Примечание о Cancel и Pin:** в БД нет колонки `synced_pinned`, поэтому
@@ -331,14 +343,15 @@ alembic history                             # история ревизий
 | --- | --- | --- |
 | `GET` | `/health` | Здоровье сервиса и БД. `200`, когда БД доступна; `503` (`degraded`), когда недоступна. |
 | `GET` | `/keitaro/{resource}` | Прокси кэшированного справочника (`offers`, `domains`, `groups`, `traffic_sources`); `?force_refresh=true` обходит кэш. Неизвестный ресурс → `404`. Ошибка Keitaro → `502`. |
-| `POST` | `/campaigns` | **Модуль 1**: создать кампанию + 2 потока в Keitaro и сохранить локально. `201`. Невалидный geo → `422`; сбой Keitaro → `502`. |
+| `POST` | `/campaigns` | **Модуль 1 (local-first)**: создать **локальный черновик** кампании + 2 потоков (`keitaro_id = NULL`, `is_dirty = True`). Keitaro **не** вызывается на запись (только чтение справочников, best-effort). `201`. Пустой `geo` → `422`. |
 | `GET` | `/campaigns` | Список локально сохранённых кампаний с вложенными потоками и офферами. |
 | `POST` | `/campaigns/{campaign_id}/streams/{stream_id}/offers` | **Add Offer**. Тело: `{offer_id, offer_name?}`. |
 | `POST` | `/campaigns/{campaign_id}/streams/{stream_id}/offers/{offer_id}/remove` | **Remove Offer** (мягкое удаление). |
 | `POST` | `/campaigns/{campaign_id}/streams/{stream_id}/offers/{offer_id}/bring-back` | **Bring Back** (`removed` → `active`). Конфликт (уже active) → `409`. |
 | `PATCH` | `/campaigns/{campaign_id}/streams/{stream_id}/offers/{offer_id}` | Задать `current_share` и/или `is_pinned`. Тело: `{current_share?, is_pinned?}`. Невозможная математика → `422`. |
-| `POST` | `/streams/{stream_id}/cancel` | **Cancel**: откат к `synced_*`. |
-| `POST` | `/streams/{stream_id}/push` | **Push to KT**: `PUT /streams/{keitaro_id}`. Ошибка Keitaro → `502` (черновик остаётся dirty). |
+| `POST` | `/streams/{stream_id}/cancel` | **Cancel (поток)**: удалить непушившийся черновик или перезаписать из живого Keitaro. Ошибка Keitaro → `502`. |
+| `POST` | `/streams/{stream_id}/push` | **Push to KT** (единственная запись в Keitaro): при первом пуше материализует кампанию + потоки, затем `PUT /streams/{keitaro_id}`. Ошибка Keitaro → `502` (черновик остаётся dirty). |
+| `POST` | `/campaigns/{campaign_id}/cancel` | **Cancel (кампания)**: удалить непушившийся черновик (`{"deleted": true}`) или перезаписать всё из живого Keitaro. Ошибка Keitaro → `502`. |
 | `POST` | `/campaigns/{campaign_id}/fetch-streams` | **Fetch from KT**: синхронизация с живыми потоками Keitaro. Ошибка Keitaro → `502`. |
 
 ### Коды ошибок
@@ -384,8 +397,9 @@ alembic history                             # история ревизий
 pytest -q
 ```
 
-Сюита покрывает чистую математику весов (`share_calculator`) и редакцию секретов
-в ошибках (`error_handling`): базовое деление на 100, фиксацию закреплённых,
-остаток округления на последнем незакреплённом, отклонение «все закреплены с
-суммой ≠ 100», один active-оффер, зажим/отклонение ручного ввода сверх лимита,
-remove/bring-back, а также гарантию отсутствия ключа в сообщениях об ошибках.
+Сюита покрывает чистую математику весов (`share_calculator`), редакцию секретов
+в ошибках (`error_handling`) и **local-first** интеграцию (`local_first`,
+через `TestClient` + temp-SQLite + fake Keitaro без сети): создание черновика без
+записи в Keitaro, материализацию кампании+потоков при первом Push, удаление
+непушившихся черновиков при Cancel, перезапись из живого сервера, и регрессию
+MissingGreenlet (сериализация `CampaignOut` со вложенными `offers` без 500).

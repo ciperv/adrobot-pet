@@ -1,6 +1,7 @@
 import { api, asArray } from "./client";
 import type {
   Campaign,
+  CancelCampaignResponse,
   CreateCampaignPayload,
   DomainRef,
   GroupRef,
@@ -66,4 +67,11 @@ export const endpoints = {
     api.post<Campaign>(`/api/v1/streams/${streamId}/push`, {}),
   cancelStream: (streamId: number) =>
     api.post<Campaign>(`/api/v1/streams/${streamId}/cancel`, {}),
+  // Campaign-level discard. Returns the updated campaign, or `{ deleted: true }`
+  // when a never-pushed local draft campaign was discarded entirely.
+  cancelCampaign: (campaignId: number) =>
+    api.post<CancelCampaignResponse>(
+      `/api/v1/campaigns/${campaignId}/cancel`,
+      {},
+    ),
 };

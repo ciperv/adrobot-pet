@@ -4,7 +4,8 @@ export type OfferStatus = "active" | "removed";
 
 export interface Campaign {
   id: number;
-  keitaro_id: number;
+  // `null` for a local draft that has not been materialised on Keitaro yet.
+  keitaro_id: number | null;
   name: string;
   alias: string | null;
   geo: string[];
@@ -18,7 +19,8 @@ export interface Campaign {
 export interface Stream {
   id: number;
   campaign_id: number;
-  keitaro_id: number;
+  // `null` for a draft stream not yet pushed to Keitaro.
+  keitaro_id: number | null;
   name: string;
   position: number;
   schema: string;
@@ -76,3 +78,10 @@ export interface OfferUpdatePayload {
 export interface HealthResponse {
   status: string;
 }
+
+// Response of POST /api/v1/campaigns/{id}/cancel.
+// Either the full updated campaign, or a `deleted` marker when a never-pushed
+// local draft campaign was discarded.
+export type CancelCampaignResponse =
+  | Campaign
+  | { detail: string; deleted: true };

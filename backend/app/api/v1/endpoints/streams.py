@@ -190,14 +190,22 @@ async def patch_offer_endpoint(
 @router.post(
     "/streams/{stream_id}/cancel",
     response_model=CampaignOut,
-    summary="Roll a stream back to its last synced state",
+    summary="Discard a stream's local draft (live server read or delete)",
 )
 async def cancel_stream_endpoint(
     stream_id: int,
+    request: Request,
     db: AsyncSession = Depends(get_db),
 ) -> Campaign:
     stream = await _load_stream(db, stream_id)
-    return await editor_service.cancel_stream(db, stream)
+    client = request.app.state.keitaro_client
+    try:
+        return await editor_service.cancel_stream(db, stream, client)
+    except KeitaroAPIError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Failed to cancel from Keitaro: {exc.message}",
+        ) from exc
 
 
 @router.post(
@@ -235,6 +243,10 @@ async def fetch_streams_endpoint(
     client = request.app.state.keitaro_client
     try:
         return await editor_service.fetch_streams(db, campaign, client)
+    except EditorError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=str(exc)
+        ) from exc
     except KeitaroAPIError as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,

@@ -69,7 +69,7 @@ class StreamOut(BaseModel):
 
     id: int
     campaign_id: int
-    keitaro_id: int
+    keitaro_id: int | None
     name: str
     position: int
     # Field is aliased to ``schema`` (its JSON/ORM name) to avoid shadowing
@@ -85,7 +85,7 @@ class CampaignOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
-    keitaro_id: int
+    keitaro_id: int | None
     name: str
     alias: str | None
     geo: list[str]

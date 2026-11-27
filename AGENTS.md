@@ -20,7 +20,7 @@
 ### Схема базы данных (SQLAlchemy 2.0 + Alembic)
 1. **`Campaign`:**
    * `id: int` (локальный PK)
-   * `keitaro_id: int` (уникальный ID кампании в Keitaro, indexed)
+   * `keitaro_id: int | None` (уникальный ID кампании в Keitaro, indexed, **nullable** — `NULL` у локального черновика до первого `Push to KT`)
    * `name: str`
    * `alias: str | None`
    * `geo: list[str]` (JSONB / JSON массив кодов стран, например `["MX", "AU", "RO"]`)
@@ -29,7 +29,7 @@
 2. **`Stream`:**
    * `id: int` (локальный PK)
    * `campaign_id: int` (FK $\rightarrow$ `Campaign.id`, `ondelete="CASCADE"`)
-   * `keitaro_id: int` (уникальный ID потока в Keitaro)
+   * `keitaro_id: int | None` (уникальный ID потока в Keitaro, indexed, **nullable** — `NULL` у локального черновика до первого `Push to KT`)
    * `name: str`
    * `position: int` (`1` или `2`)
    * `schema: str` (`"redirect"` или `"landings"`)
@@ -52,17 +52,19 @@
   * В FastAPI настроить `CORSMiddleware` (разрешить `http://localhost:5173`, `http://localhost:3000` и внутренние адреса Docker).
   * На фронтенде настроить проксирование запросов `/api` через `vite.config.ts` (и/или `nginx` в production-сборке) на `http://backend:8000` (с фоллбэком на `VITE_API_URL` / `http://localhost:8000` при локальном запуске вне Docker).
 
-### Модуль 1: «Создаватор» кампаний (`POST /api/v1/campaigns`)
-* **Входные данные:** `name: str`, `geo: str` (строка кодов стран через запятую, например `"MX,AU,RO"` $\rightarrow$ парсится в `["MX", "AU", "RO"]`), `offer_id: int`, опционально `domain_id`, `group_id`, `traffic_source_id`.
-* **Дефолты:** Если `domain_id`, `group_id` или `traffic_source_id` не переданы, автоматически найти через Keitaro API домен `in.posdk.xyz`, группу `FORTESTS` и источник `FORTESTS` (или взять первый доступный из справочников).
-* **Последовательность создания в Keitaro API:**
-  1. Создать кампанию (`POST /admin_api/v1/campaigns`): `type = "position"`, `cost_type = "CPC"`, `cost_value = 0`, `cost_auto = True`, плюс `domain_id`, `group_id`, `traffic_source_id`.
-  2. Создать **Поток 1** (`POST /admin_api/v1/streams`, `position = 1`): фильтр `country` в режиме `accept` со списком стран из `geo`; действие — редирект (`schema = "redirect"`, `action_type = "http"`) на `https://google.com`.
-  3. Создать **Поток 2** (`POST /admin_api/v1/streams`, `position = 2`): без гео-фильтров, `schema = "landings"`, привязать выбранный `offer_id` с `share = 100`.
-  4. Сохранить кампанию, оба потока (`is_dirty = False`) и оффер в локальную БД (`synced_share = 100`, `current_share = 100`, `status = "active"`, `synced_status = "active"`).
+### Модуль 1: «Создаватор» кампаний (`POST /api/v1/campaigns`) — LOCAL-FIRST
+* **Архитектура:** строго **local-first (draft-first)**. Эндпоинт создаёт **только локальный черновик** в Postgres и **не выполняет никаких записей в Keitaro**. Единственный путь записи в Keitaro — кнопка `Push to KT` (Модуль 2).
+* **Входные данные:** `name: str`, `geo: str` (строка кодов стран через запятую, например `"MX,AU,RO"` $\rightarrow$ парсится в `["MX", "AU", "RO"]`; пустой geo $\rightarrow$ `422`), `offer_id: int`, опционально `domain_id`, `group_id`, `traffic_source_id`.
+* **Дефолты (только чтение справочников, best-effort):** Если `domain_id`, `group_id` или `traffic_source_id` не переданы, найти через Keitaro API домен `in.posdk.xyz` (на стенде отсутствует → первый доступный домен), группу `FORTESTS` и источник `FORTESTS`. `offer_name` берётся из справочника офферов (best-effort). Если Keitaro недоступен — id остаются `None` (разрешаются позже при Push), черновик всё равно создаётся.
+* **Что сохраняется локально (одна транзакция):**
+  1. `Campaign(keitaro_id=None, ...)` с сохранёнными `domain_id`/`group_id`/`traffic_source_id` и `geo`.
+  2. **Поток 1** (`keitaro_id=None`, `position=1`, `schema="redirect"`, `is_dirty=True`). Редирект-таргет `https://google.com` — константа сервиса.
+  3. **Поток 2** (`keitaro_id=None`, `position=2`, `schema="landings"`, `is_dirty=True`).
+  4. Оффер на потоке 2 (`current_share=100`, `synced_share=0`, `status="active"`, `synced_status=None`, `is_pinned=False`).
+  5. Кампания перезагружается через `selectinload(Campaign.streams).selectinload(Stream.offers)` и возвращается как `CampaignOut` (регрессия MissingGreenlet исключена).
 
 ### Модуль 2: «Редактор» и двусторонняя синхронизация
-Редактор работает с локальным состоянием в БД (черновик) и синхронизирует его с Keitaro по кнопкам:
+Редактор работает с локальным состоянием в БД (черновик) и синхронизирует его с Keitaro по кнопкам. **Add/Remove/Bring Back/Share/Pin работают только с локальной БД** (ставят `is_dirty=True`, Keitaro не вызывают).
 
 * **Математика весов (`share_calculator.py`):**
   * Сумма `current_share` всех `active` офферов в потоке всегда равна `100` (если есть хотя бы 1 активный оффер).
@@ -73,11 +75,23 @@
   1. **Add Offer:** добавляет оффер (или восстанавливает из `removed` в `active`), пересчитывает веса, ставит `stream.is_dirty = True`.
   2. **Remove Offer:** мягкое удаление — переводит в `status = "removed"`, `current_share = 0`, `is_pinned = False`, перераспределяет вес среди оставшихся `active`, ставит `stream.is_dirty = True`.
   3. **Bring Back:** возвращает оффер из `removed` в `active`, пересчитывает веса, ставит `stream.is_dirty = True`.
-  4. **Cancel:** откатывает изменения потока к `synced_*` (`current_share = synced_share`, `status = synced_status`; записи с `synced_status == None`, добавленные локально и ни разу не пушившиеся в KT, удаляются), сбрасывает `stream.is_dirty = False`.
-  5. **Push to KT:** отправляет `active` офферы с `current_share` в Keitaro (`PUT /admin_api/v1/streams/{keitaro_stream_id}`), обновляет `synced_share = current_share`, `synced_status = status`, ставит `stream.is_dirty = False`.
-  6. **Fetch Streams from KT:** запрашивает актуальные потоки кампании из Keitaro (`GET /admin_api/v1/campaigns/{keitaro_campaign_id}/streams`):
+  4. **Cancel (поток, `POST /streams/{stream_id}/cancel`):**
+     * Если `stream.keitaro_id is None` (непушившийся черновик): поток и его офферы **удаляются** из локальной БД (cascade).
+     * Иначе: **чтение живого** состояния с сервера (`client.get_stream(keitaro_id)` → `GET /streams/{id}`) и перезапись локального черновика: KT-офферы upsert как `active` (`current_share=synced_share=share_from_kt`, `is_pinned=False`); локальные `active`-офферы, пропавшие из KT → `removed`/`synced_status=removed`/веса 0; локальные офферы с `synced_status is None` (не пушились) удаляются; `is_dirty=False`.
+  5. **Cancel (кампания, `POST /campaigns/{campaign_id}/cancel`, НОВЫЙ):**
+     * Если `campaign.keitaro_id is None`: кампания целиком удаляется (cascade), ответ `{"detail":"Draft campaign discarded","deleted":true}`.
+     * Иначе: `GET /campaigns/{keitaro_id}/streams` и перезапись всех локальных потоков/офферов из живого сервера (те же правила, `is_pinned=False`, `is_dirty=False`).
+     * Ошибка Keitaro при cancel-запушенного → `502`, локальных изменений нет.
+  6. **Push to KT (`POST /streams/{stream_id}/push`, ЕДИНСТВЕННЫЙ путь записи в Keitaro):**
+     * Загрузить поток + кампанию (`selectinload`). Собрать payload из **локального** черновика.
+     * Если `campaign.keitaro_id is None`: сначала `POST /campaigns` (сохранённые name/alias/type/cost/domain/group/traffic_source), проставить `campaign.keitaro_id`. Затем для каждого потока кампании с `keitaro_id is None` — `POST /streams` (stream1 → redirect + country(geo) фильтр на `https://google.com`; stream2 → landings + его active-офферы), проставить `stream.keitaro_id`. (Первый Push материализует кампанию + оба потока на сервере.)
+     * Для целевого потока: `PUT /streams/{keitaro_id}` с его текущими active-офферами (`current_share`) (для stream1 — redirect-конфиг).
+     * На успехе: у пушившегося потока `synced_share=current_share`, `synced_status=status`, `is_dirty=False`; у только что созданных соседних потоков тоже `is_dirty=False` и `synced_*=current`. Коммит; reload; `CampaignOut`.
+     * При **любой** ошибке Keitaro: rollback (без частичного коммита `keitaro_id`), `is_dirty` остаётся `True`, поднимается `KeitaroAPIError` → `502` (redacted).
+     * Если `keitaro_id` уже есть: только `PUT` (без create).
+  7. **Fetch Streams from KT:** остаётся как есть (живое чтение `GET /campaigns/{keitaro_campaign_id}/streams`):
      * Существующие в KT офферы обновляет/создаёт как `active` (`synced_share = current_share = share_from_kt`).
-     * Офферы, которые в локальной БД были `active`, но пропали из ответа KT (удалены вручную в админке), переводит в `status = "removed"`, `synced_status = "removed"`, `current_share = 0`, `synced_share = 0`.
+     * Офферы, которые в локальной БД были `active`, но пропали из ответа KT, переводит в `status = "removed"`, `synced_status = "removed"`, `current_share = 0`, `synced_share = 0`.
      * Сбрасывает `stream.is_dirty = False`.
 
 ---

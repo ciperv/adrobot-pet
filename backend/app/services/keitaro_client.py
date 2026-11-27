@@ -114,9 +114,6 @@ class KeitaroClient:
     async def _put(self, path: str, json: Any | None = None) -> Any:
         return await self._request("PUT", path, json=json)
 
-    async def _delete(self, path: str) -> Any:
-        return await self._request("DELETE", path)
-
     # ------------------------------------------------------------------ #
     # Reference dictionaries
     # ------------------------------------------------------------------ #
@@ -141,11 +138,6 @@ class KeitaroClient:
     async def create_campaign(self, payload: dict[str, Any]) -> dict[str, Any]:
         return await self._post("/campaigns", json=payload)
 
-    async def delete_campaign(self, campaign_id: int) -> Any:
-        """Move a campaign to the archive (best-effort cleanup)."""
-
-        return await self._delete(f"/campaigns/{campaign_id}")
-
     async def create_stream(self, payload: dict[str, Any]) -> dict[str, Any]:
         return await self._post("/streams", json=payload)
 
@@ -153,6 +145,11 @@ class KeitaroClient:
         self, campaign_id: int
     ) -> list[dict[str, Any]]:
         return await self._get(f"/campaigns/{campaign_id}/streams")
+
+    async def get_stream(self, stream_id: int) -> dict[str, Any]:
+        """Fetch a single live stream (with its offers) from Keitaro."""
+
+        return await self._get(f"/streams/{stream_id}")
 
     async def update_stream(
         self, stream_id: int, payload: dict[str, Any]

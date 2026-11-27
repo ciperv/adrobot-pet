@@ -1,13 +1,25 @@
-"""Module 2 — the stream editor and two-way synchronisation.
+"""Module 2 — the stream editor and two-way synchronisation (local-first).
 
-These coroutines mutate the local draft state (the ``Stream`` / ``StreamOffer``
-rows) and keep ``Stream.is_dirty`` in sync with the user's intent. All weight
-maths is delegated to :mod:`app.services.share_calculator` (pure, unit-tested).
+The local Postgres database is the primary **draft** store. The editor mutates
+local ``Stream`` / ``StreamOffer`` rows and keeps ``Stream.is_dirty`` in sync
+with the user's intent; nothing is written to Keitaro until the user explicitly
+clicks "Push to KT".
 
-Every function that changes the draft sets ``stream.is_dirty = True`` and
-commits in a single transaction; on failure the transaction is rolled back and
-the exception propagates to the API layer. ``push_stream`` and ``fetch_streams``
-talk to Keitaro through :class:`~app.services.keitaro_client.KeitaroClient`.
+Weight maths is delegated to :mod:`app.services.share_calculator` (pure,
+unit-tested).
+
+Every local mutation sets ``stream.is_dirty = True`` and commits in a single
+transaction; on failure the transaction is rolled back and the exception
+propagates to the API layer.
+
+Keitaro is touched in exactly three places:
+
+* :func:`push_stream` — the **only** write path. The first push of a draft
+  campaign materialises the campaign and all of its streams on the server, then
+  updates the target stream.
+* :func:`cancel_stream` / :func:`cancel_campaign` — read the **live** server
+  state and overwrite the local draft from it (or delete a never-pushed draft).
+* :func:`fetch_streams` — live read that mirrors the server into the draft.
 """
 
 from __future__ import annotations
@@ -22,6 +34,12 @@ from app.models.campaign import Campaign
 from app.models.stream import Stream
 from app.models.stream_offer import OfferStatus, StreamOffer
 from app.services import share_calculator as calc
+from app.services.campaign_service import (
+    REDIRECT_URL,
+    _resolve_domain_id,
+    _resolve_group_id,
+    _resolve_traffic_source_id,
+)
 from app.services.keitaro_client import KeitaroAPIError, KeitaroClient
 
 
@@ -43,7 +61,8 @@ async def _reload_campaign(db: AsyncSession, campaign_id: int) -> Campaign:
     This is the single source of truth for editor responses: every mutating
     operation returns the freshly reloaded :class:`Campaign` (with
     ``selectinload(streams + offers)``) so the frontend can re-apply the whole
-    campaign tree from one consistent payload.
+    campaign tree from one consistent payload — and so Pydantic never triggers
+    a lazy load (the MissingGreenlet regression) during serialisation.
     """
 
     stmt = (
@@ -62,7 +81,7 @@ def _find_offer(stream: Stream, offer_id: int) -> StreamOffer | None:
 
 
 # --------------------------------------------------------------------------- #
-# Add / remove / bring-back
+# Add / remove / bring-back / patch (local-only mutations)
 # --------------------------------------------------------------------------- #
 async def add_offer(
     db: AsyncSession,
@@ -190,90 +209,327 @@ async def update_offer(
 
 
 # --------------------------------------------------------------------------- #
-# Cancel (rollback to synced state)
+# Cancel (rollback) — live server read, or delete a never-pushed draft
 # --------------------------------------------------------------------------- #
-async def cancel_stream(db: AsyncSession, stream: Stream) -> Campaign:
-    """Roll the stream back to its last synced state and clear the dirty flag.
+async def _safe_offer_names(client: KeitaroClient) -> dict[int, str]:
+    """Best-effort ``offer_id -> name`` map (never raises)."""
 
-    ``current_share`` / ``status`` are restored from ``synced_*``. Rows that were
-    added locally and never pushed (``synced_status is None``) are deleted.
+    names: dict[int, str] = {}
+    try:
+        for offer in await client.get_offers() or []:
+            try:
+                names[int(offer["id"])] = str(offer.get("name") or offer["id"])
+            except (KeyError, TypeError, ValueError):
+                continue
+    except KeitaroAPIError:
+        names = {}
+    return names
 
-    Note (intended behaviour): there is no ``synced_pinned`` column, so Cancel
-    also resets ``is_pinned = False`` on every rolled-back offer — pins are a
-    draft-only concept and do not survive a Cancel. This is documented in the
-    README.
+
+async def _apply_kt_to_stream(
+    db: AsyncSession,
+    stream: Stream,
+    kt_stream: dict[str, Any],
+    offer_names: dict[int, str],
+) -> None:
+    """Overwrite a local stream's offers from a live Keitaro stream payload.
+
+    * Local offers added locally and never pushed (``synced_status is None``)
+      are deleted.
+    * Every Keitaro offer is upserted as ``active`` with
+      ``current_share = synced_share = share_from_kt`` and ``is_pinned=False``.
+    * Local ``active`` offers absent from Keitaro become ``removed`` /
+      ``synced_status=removed`` with zeroed weights and ``is_pinned=False``.
+
+    The caller is responsible for setting ``stream.is_dirty = False`` and
+    committing.
     """
 
+    kt_offer_map = _kt_offers(kt_stream)
+
+    # 1. Drop locally-added, never-pushed offers.
+    for offer in list(stream.offers):
+        if offer.synced_status is None:
+            stream.offers.remove(offer)
+            await db.delete(offer)
+
+    # 2. Upsert every Keitaro offer as active.
+    local_by_offer = {offer.offer_id: offer for offer in stream.offers}
+    for offer_id, share in kt_offer_map.items():
+        local = local_by_offer.get(offer_id)
+        if local is None:
+            stream.offers.append(
+                StreamOffer(
+                    stream_id=stream.id,
+                    offer_id=offer_id,
+                    offer_name=offer_names.get(offer_id, str(offer_id)),
+                    current_share=share,
+                    synced_share=share,
+                    is_pinned=False,
+                    status=OfferStatus.active,
+                    synced_status=OfferStatus.active,
+                )
+            )
+        else:
+            local.current_share = share
+            local.synced_share = share
+            local.status = OfferStatus.active
+            local.synced_status = OfferStatus.active
+            local.is_pinned = False
+
+    # 3. Local active offers that disappeared from Keitaro -> removed.
+    for offer in stream.offers:
+        if calc.is_active(offer) and offer.offer_id not in kt_offer_map:
+            offer.status = OfferStatus.removed
+            offer.synced_status = OfferStatus.removed
+            offer.current_share = 0
+            offer.synced_share = 0
+            offer.is_pinned = False
+
+
+async def cancel_stream(
+    db: AsyncSession, stream: Stream, client: KeitaroClient
+) -> Campaign:
+    """Cancel a stream's local draft.
+
+    * Never pushed (``keitaro_id is None``): the local draft stream (and its
+      offers, via cascade) is deleted.
+    * Already on Keitaro: the live stream is fetched and the local draft is
+      overwritten from it (see :func:`_apply_kt_to_stream`).
+    """
+
+    campaign_id = stream.campaign_id
+
+    if stream.keitaro_id is None:
+        try:
+            await db.delete(stream)
+            await _commit(db)
+        except Exception:
+            await _rollback(db)
+            raise
+        return await _reload_campaign(db, campaign_id)
+
     try:
-        for offer in list(stream.offers):
-            if offer.synced_status is None:
-                stream.offers.remove(offer)
-                await db.delete(offer)
-            else:
-                offer.current_share = offer.synced_share
-                offer.status = offer.synced_status
-                # Pins are draft-only: Cancel drops them (no synced_pinned).
-                offer.is_pinned = False
+        kt_stream = await client.get_stream(stream.keitaro_id)
+    except KeitaroAPIError:
+        await _rollback(db)
+        raise
+
+    offer_names = await _safe_offer_names(client)
+    try:
+        await _apply_kt_to_stream(db, stream, kt_stream, offer_names)
         stream.is_dirty = False
         await _commit(db)
-        return await _reload_campaign(db, stream.campaign_id)
+        return await _reload_campaign(db, campaign_id)
+    except Exception:
+        await _rollback(db)
+        raise
+
+
+async def cancel_campaign(
+    db: AsyncSession, campaign: Campaign, client: KeitaroClient
+) -> Campaign | None:
+    """Cancel a whole campaign's local draft.
+
+    * Never pushed (``keitaro_id is None``): the entire local campaign (and its
+      streams/offers, via cascade) is deleted and ``None`` is returned so the
+      endpoint can respond with a "discarded" payload.
+    * Already on Keitaro: every local stream/offer is overwritten from the live
+      server (same rules as :func:`cancel_stream`, applied to all streams).
+    """
+
+    if campaign.keitaro_id is None:
+        try:
+            await db.delete(campaign)
+            await _commit(db)
+        except Exception:
+            await _rollback(db)
+            raise
+        return None
+
+    try:
+        kt_streams = await client.get_campaign_streams(campaign.keitaro_id)
+    except KeitaroAPIError:
+        await _rollback(db)
+        raise
+
+    offer_names = await _safe_offer_names(client)
+    kt_by_id = {
+        int(kt_stream["id"]): kt_stream
+        for kt_stream in kt_streams
+        if "id" in kt_stream
+    }
+
+    try:
+        for stream in list(campaign.streams):
+            if stream.keitaro_id is None:
+                # Local-only draft stream inside a pushed campaign (not on the
+                # server yet): drop it.
+                await db.delete(stream)
+                continue
+            kt_stream = kt_by_id.get(stream.keitaro_id)
+            if kt_stream is None:
+                # The stream no longer exists upstream (deleted in the Keitaro
+                # admin). There is nothing to overwrite the local draft from, so
+                # we leave its offers untouched — but we still clear ``is_dirty``
+                # so the draft reflects server truth (the stream is gone there)
+                # and does not stay amber forever with no way to resolve via
+                # Cancel (which would keep skipping it).
+                stream.is_dirty = False
+                continue
+            await _apply_kt_to_stream(db, stream, kt_stream, offer_names)
+            stream.is_dirty = False
+        await _commit(db)
+        return await _reload_campaign(db, campaign.id)
     except Exception:
         await _rollback(db)
         raise
 
 
 # --------------------------------------------------------------------------- #
-# Push to Keitaro
+# Push to Keitaro — the ONLY write path
 # --------------------------------------------------------------------------- #
-def _build_stream_update_payload(stream: Stream) -> dict[str, Any]:
-    """Build the ``PUT /streams/{id}`` body from the local active offers."""
+def _country_filter(campaign: Campaign) -> list[dict[str, Any]]:
+    if not campaign.geo:
+        return []
+    return [{"name": "country", "mode": "accept", "payload": campaign.geo}]
 
-    active_offers = [
+
+def _active_offer_payload(stream: Stream) -> list[dict[str, Any]]:
+    return [
         {"offer_id": offer.offer_id, "share": offer.current_share, "state": "active"}
         for offer in stream.offers
         if calc.is_active(offer)
     ]
+
+
+def _build_campaign_create_payload(campaign: Campaign) -> dict[str, Any]:
     return {
-        "name": stream.name,
+        "name": campaign.name,
+        "alias": campaign.alias,
+        "type": "position",
+        "cost_type": "CPC",
+        "cost_value": 0,
+        "cost_auto": True,
+        "domain_id": campaign.domain_id,
+        # The Admin API schema types group_id as a string.
+        "group_id": str(campaign.group_id) if campaign.group_id is not None else None,
+        "traffic_source_id": campaign.traffic_source_id,
+    }
+
+
+def _build_stream_payload(
+    campaign: Campaign, stream: Stream, *, include_campaign: bool
+) -> dict[str, Any]:
+    """Build a ``POST`` (include_campaign=True) or ``PUT`` stream body."""
+
+    payload: dict[str, Any] = {
         "type": "regular",
+        "name": stream.name,
         "position": stream.position,
         "schema": stream.schema,
+        # ``action_type`` is required by the API schema for both schemas.
         "action_type": "http",
-        "offers": active_offers,
     }
+    if include_campaign:
+        payload["campaign_id"] = campaign.keitaro_id
+    if stream.schema == "redirect":
+        payload["action_options"] = {"url": REDIRECT_URL}
+        payload["filters"] = _country_filter(campaign)
+    else:  # landings
+        payload["offers"] = _active_offer_payload(stream)
+    return payload
+
+
+async def _ensure_campaign_refs(client: KeitaroClient, campaign: Campaign) -> None:
+    """Resolve any still-missing reference ids just before the first push."""
+
+    if campaign.domain_id is None:
+        campaign.domain_id = await _resolve_domain_id(client, None)
+    if campaign.group_id is None:
+        campaign.group_id = await _resolve_group_id(client, None)
+    if campaign.traffic_source_id is None:
+        campaign.traffic_source_id = await _resolve_traffic_source_id(client, None)
 
 
 async def push_stream(
     db: AsyncSession, stream: Stream, client: KeitaroClient
 ) -> Campaign:
-    """Push the active offers' ``current_share`` to Keitaro.
+    """Push the local draft to Keitaro (the only write path).
 
-    On success ``synced_share`` / ``synced_status`` are refreshed and the stream
-    is marked clean. On a Keitaro error the transaction is rolled back, leaving
-    ``is_dirty`` untouched (``True``) so the user can retry.
+    If the campaign has never been pushed (``keitaro_id is None``) the campaign
+    is created first, then every stream that is not yet on the server is
+    created. Finally the target stream is updated (``PUT``) with its current
+    active offers. On success the pushed stream and any just-created sibling
+    streams are marked clean with ``synced_* = current_*``.
+
+    On **any** Keitaro error the transaction is rolled back (``is_dirty`` stays
+    ``True`` and no ``keitaro_id`` is persisted) and :class:`KeitaroAPIError`
+    propagates so the endpoint can return a redacted 502.
     """
 
-    payload = _build_stream_update_payload(stream)
+    # Work against a fully-loaded campaign tree (siblings + offers included).
+    campaign = await _reload_campaign(db, stream.campaign_id)
+    target = next((s for s in campaign.streams if s.id == stream.id), None)
+    if target is None:  # pragma: no cover - defensive; stream always belongs
+        raise EditorError(f"Stream {stream.id} does not belong to its campaign.")
+
+    newly_created: list[Stream] = []
     try:
-        await client.update_stream(stream.keitaro_id, payload)
+        # 1. Materialise the campaign on the server if this is the first push.
+        if campaign.keitaro_id is None:
+            await _ensure_campaign_refs(client, campaign)
+            kt_campaign = await client.create_campaign(
+                _build_campaign_create_payload(campaign)
+            )
+            campaign.keitaro_id = int(kt_campaign["id"])
+
+        # 2. Create any streams that are not yet on the server.
+        for sibling in campaign.streams:
+            if sibling.keitaro_id is None:
+                kt_stream = await client.create_stream(
+                    _build_stream_payload(campaign, sibling, include_campaign=True)
+                )
+                sibling.keitaro_id = int(kt_stream["id"])
+                newly_created.append(sibling)
+
+        # 3. Update the target stream with its current draft state.
+        await client.update_stream(
+            target.keitaro_id,
+            _build_stream_payload(campaign, target, include_campaign=False),
+        )
     except KeitaroAPIError:
         await _rollback(db)
         raise
+    except (KeyError, TypeError) as exc:
+        await _rollback(db)
+        raise KeitaroAPIError(
+            0, "Keitaro returned an unexpected create/update response."
+        ) from exc
 
     try:
-        for offer in stream.offers:
+        # Mark the pushed stream clean.
+        for offer in target.offers:
             offer.synced_share = offer.current_share
             offer.synced_status = offer.status
-        stream.is_dirty = False
+        target.is_dirty = False
+
+        # Sibling streams just created on the server now exist there too.
+        for sibling in newly_created:
+            for offer in sibling.offers:
+                offer.synced_share = offer.current_share
+                offer.synced_status = offer.status
+            sibling.is_dirty = False
+
         await _commit(db)
-        return await _reload_campaign(db, stream.campaign_id)
+        return await _reload_campaign(db, campaign.id)
     except Exception:
         await _rollback(db)
         raise
 
 
 # --------------------------------------------------------------------------- #
-# Fetch streams from Keitaro
+# Fetch streams from Keitaro (live read)
 # --------------------------------------------------------------------------- #
 def _kt_offers(kt_stream: dict[str, Any]) -> dict[int, int]:
     """Map ``offer_id -> share`` from a Keitaro stream payload."""
@@ -300,23 +556,21 @@ async def fetch_streams(
     * Every touched stream is marked clean (``is_dirty = False``).
     """
 
+    if campaign.keitaro_id is None:
+        # A never-pushed local draft has no server-side campaign to read from.
+        # Fail fast (mapped to HTTP 409) instead of calling
+        # ``GET /campaigns/None/streams``.
+        raise EditorError(
+            "Campaign has not been pushed to Keitaro yet (draft)."
+        )
+
     try:
         kt_streams = await client.get_campaign_streams(campaign.keitaro_id)
     except KeitaroAPIError:
         await _rollback(db)
         raise
 
-    # Best-effort offer-name dictionary so freshly created offers get a real
-    # name instead of the numeric ID. Falls back to str(id) when unavailable.
-    offer_names: dict[int, str] = {}
-    try:
-        for offer in await client.get_offers() or []:
-            try:
-                offer_names[int(offer["id"])] = str(offer.get("name") or offer["id"])
-            except (KeyError, TypeError, ValueError):
-                continue
-    except KeitaroAPIError:
-        offer_names = {}
+    offer_names = await _safe_offer_names(client)
 
     kt_by_id = {
         int(kt_stream["id"]): kt_stream

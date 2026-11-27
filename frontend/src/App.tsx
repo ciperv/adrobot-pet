@@ -234,20 +234,28 @@ function Workspace() {
   }, [selectedId, campaigns, log, applyCampaign, loadCampaigns]);
 
   const handleAddOffer = useCallback(
-    async (streamId: number, offer: OfferRef) => {
+    async (streamId: number, offer: OfferRef): Promise<boolean> => {
       if (selectedId == null) {
-        return;
+        return false;
       }
+      let ok = false;
       await runPending(`add:${streamId}`, async () => {
         log(`Adding offer "${offer.name}" (#${offer.id}) to stream #${streamId}…`, "info");
         try {
-          const updated = await endpoints.addOffer(selectedId, streamId, offer.id);
+          const updated = await endpoints.addOffer(
+            selectedId,
+            streamId,
+            offer.id,
+            offer.name,
+          );
           applyCampaign(updated);
           log(`Offer "${offer.name}" added to stream #${streamId}`, "success");
+          ok = true;
         } catch (err) {
           log(`Add offer failed — ${errorMessage(err)}`, "error");
         }
       });
+      return ok;
     },
     [selectedId, log, applyCampaign, runPending],
   );

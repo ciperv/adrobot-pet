@@ -7,7 +7,7 @@ interface StreamEditorProps {
   offers: OfferRef[];
   offersLoading: boolean;
   isPending: (key: string) => boolean;
-  onAddOffer: (streamId: number, offer: OfferRef) => void;
+  onAddOffer: (streamId: number, offer: OfferRef) => Promise<boolean>;
   onShareChange: (offer: StreamOffer, share: number) => void;
   onTogglePin: (offer: StreamOffer) => void;
   onRemove: (offer: StreamOffer) => void;

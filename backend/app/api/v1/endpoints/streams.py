@@ -93,6 +93,7 @@ async def add_offer_endpoint(
     campaign_id: int,
     stream_id: int,
     payload: OfferAdd,
+    request: Request,
     db: AsyncSession = Depends(get_db),
 ) -> Campaign:
     stream = await _load_stream(db, stream_id)
@@ -101,9 +102,14 @@ async def add_offer_endpoint(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Stream {stream_id} does not belong to campaign {campaign_id}.",
         )
+    client = request.app.state.keitaro_client
     try:
         return await editor_service.add_offer(
-            db, stream, offer_id=payload.offer_id, offer_name=payload.offer_name
+            db,
+            stream,
+            offer_id=payload.offer_id,
+            offer_name=payload.offer_name,
+            client=client,
         )
     except ShareCalculationError as exc:
         raise _map_share_error(exc) from exc

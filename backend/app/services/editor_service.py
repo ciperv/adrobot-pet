@@ -106,8 +106,18 @@ async def add_offer(
     *,
     offer_id: int,
     offer_name: str | None = None,
+    client: KeitaroClient | None = None,
 ) -> Campaign:
-    """Add a new offer or restore a removed one, then recalculate weights."""
+    """Add a new offer or restore a removed one, then recalculate weights.
+
+    When ``offer_name`` is not supplied it is resolved from the cached Keitaro
+    offers dictionary (best-effort, same source ``Fetch`` uses), falling back to
+    the numeric id only if the lookup fails — so the row shows a real name
+    instead of ``#<id>``.
+    """
+
+    if offer_name is None and client is not None:
+        offer_name = (await _safe_offer_names(client)).get(offer_id)
 
     try:
         existing = _find_offer(stream, offer_id)
@@ -116,6 +126,9 @@ async def add_offer(
                 # Already active — idempotent no-op, keep the stream clean.
                 await _commit(db)
                 return await _reload_campaign(db, stream.campaign_id)
+            # Restore: refresh the name if we now have a better one.
+            if offer_name:
+                existing.offer_name = offer_name
             calc.bring_back(existing, OfferStatus.active)
         else:
             existing = StreamOffer(

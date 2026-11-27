@@ -38,10 +38,15 @@ export const endpoints = {
 
   // Editor mutations. All return the updated campaign (with nested
   // streams + offers) so the UI can reflect server truth.
-  addOffer: (campaignId: number, streamId: number, offerId: number) =>
+  addOffer: (
+    campaignId: number,
+    streamId: number,
+    offerId: number,
+    offerName?: string,
+  ) =>
     api.post<Campaign>(
       `/api/v1/campaigns/${campaignId}/streams/${streamId}/offers`,
-      { offer_id: offerId },
+      { offer_id: offerId, offer_name: offerName ?? null },
     ),
   removeOffer: (campaignId: number, streamId: number, offerId: number) =>
     api.post<Campaign>(

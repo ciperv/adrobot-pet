@@ -10,7 +10,7 @@ interface StreamCardProps {
   offers: OfferRef[];
   offersLoading: boolean;
   isPending: (key: string) => boolean;
-  onAddOffer: (offer: OfferRef) => void;
+  onAddOffer: (offer: OfferRef) => Promise<boolean>;
   onShareChange: (offer: StreamOffer, share: number) => void;
   onTogglePin: (offer: StreamOffer) => void;
   onRemove: (offer: StreamOffer) => void;
@@ -40,12 +40,17 @@ export function StreamCard({
   const cancelling = isPending(`cancel:${stream.id}`);
   const adding = isPending(`add:${stream.id}`);
 
-  function addPicked() {
+  async function addPicked() {
     if (!pickedOffer || adding) {
       return;
     }
-    onAddOffer(pickedOffer);
-    setPickedOffer(null);
+    const picked = pickedOffer;
+    const ok = await onAddOffer(picked);
+    // Clear the picker + search box only after a successful add. If the add
+    // failed, keep the selection so the user can retry.
+    if (ok) {
+      setPickedOffer(null);
+    }
   }
 
   return (

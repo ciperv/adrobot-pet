@@ -37,9 +37,9 @@ export function OfferAutocomplete({
   );
 
   useEffect(() => {
-    if (selected) {
-      setQuery(selected.name);
-    }
+    // Sync the search box with the selection: show the selected offer's name,
+    // or clear it when nothing is selected (e.g. right after a successful Add).
+    setQuery(selected ? selected.name : "");
   }, [selected]);
 
   useEffect(() => {

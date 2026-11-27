@@ -231,6 +231,16 @@ export function StreamCard({
             />
           </div>
 
+          <div className="flex justify-end">
+            <Button
+              variant="secondary"
+              onClick={commitConfig}
+              disabled={configPending}
+            >
+              {configPending ? "Applying…" : "Apply"}
+            </Button>
+          </div>
+
           <button
             type="button"
             onClick={() => setAdvancedOpen((v) => !v)}
